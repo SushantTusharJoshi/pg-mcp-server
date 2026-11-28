@@ -3,6 +3,7 @@
 1. Concurrent first calls each opened their own pool (N x 5 connections, leaked).
 2. A call cancelled mid-flight (client timeout, MCP cancel) left no audit record.
 3. A database error quoting a huge value came back over QUERY_MAX_BYTES.
+4. Callers beyond the pool waited for a connection with no bound (now PG_MCP_POOL_ACQUIRE_TIMEOUT_S).
 """
 
 import asyncio
@@ -39,6 +40,7 @@ def test_concurrent_first_calls_share_one_pool(fresh_pool):
     pools = asyncio.run(burst())
     assert len(fresh_pool) == 1
     assert all(p is pools[0] for p in pools)
+    assert fresh_pool[0][1]["min_size"] == server.POOL_MIN_SIZE
     assert fresh_pool[0][1]["max_size"] == server.POOL_MAX_SIZE
 
 
@@ -116,7 +118,7 @@ def test_cancel_during_release_writes_one_record(monkeypatch, _audit_to_tmp):
     conn = fakes.Conn(fetch_rows={"information_schema.tables": [{"table_name": "books", "row_count": 20}]})
 
     class Pool:
-        def acquire(self):
+        def acquire(self, timeout=None):
             return SlowRelease(conn)
 
     async def fake_get_pool():
@@ -154,3 +156,68 @@ def test_database_error_response_stays_within_byte_cap(monkeypatch, _audit_to_tm
     [record] = _records(_audit_to_tmp)
     assert record["outcome"] == "error"
     assert record["output_bytes"] <= server.MAX_BYTES
+
+
+class _BusyPool:
+    """Every pooled connection is taken: acquire waits out its timeout, as asyncpg does."""
+
+    def __init__(self):
+        self.acquire_timeouts = []
+
+    def acquire(self, timeout=None):
+        self.acquire_timeouts.append(timeout)
+
+        class _Wait:
+            async def __aenter__(self):
+                raise asyncio.TimeoutError()
+
+            async def __aexit__(self, *exc):
+                raise AssertionError("never acquired, so never released")
+
+        return _Wait()
+
+
+@pytest.mark.parametrize("tool", sorted(CALLS))
+def test_pool_timeout_is_a_generic_error_with_an_audit_line(tool, monkeypatch, _audit_to_tmp):
+    pool = _BusyPool()
+
+    async def busy_get_pool():
+        return pool
+
+    monkeypatch.setattr(server, "get_pool", busy_get_pool)
+    with pytest.raises(ToolError) as info:
+        asyncio.run(CALLS[tool]())
+
+    assert str(info.value) == server.POOL_BUSY
+    assert pool.acquire_timeouts == [server.POOL_ACQUIRE_TIMEOUT_S]
+    [record] = _records(_audit_to_tmp)
+    assert (record["tool"], record["outcome"]) == (tool, "pool_timeout")
+    assert record["output_bytes"] == len(server.POOL_BUSY.encode("utf-8"))
+    assert "sqlstate" not in record
+    assert "canary-123" not in _audit_to_tmp.read_text()
+
+
+def test_timeout_inside_the_call_is_not_a_pool_timeout(monkeypatch, _audit_to_tmp):
+    """Only the wait for a connection maps to pool_timeout; a TimeoutError after acquiring stays an error."""
+
+    class Late(fakes.Conn):
+        def cursor(self, sql, *args, prefetch=None):
+            raise asyncio.TimeoutError()
+
+    fakes.install(monkeypatch, server, Late())
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(server.query("SELECT 1"))
+    assert [r["outcome"] for r in _records(_audit_to_tmp)] == ["error"]
+
+
+def test_tools_pass_the_acquire_timeout(monkeypatch, _audit_to_tmp):
+    conn = fakes.Conn(rows=[{"one": 1}])
+    pool = fakes.Pool(conn)
+
+    async def fake_get_pool():
+        return pool
+
+    monkeypatch.setattr(server, "get_pool", fake_get_pool)
+    monkeypatch.setattr(server, "POOL_ACQUIRE_TIMEOUT_S", 0.25)
+    assert "(1 row)" in asyncio.run(server.query("SELECT 1 AS one"))
+    assert pool.acquire_timeouts == [0.25]

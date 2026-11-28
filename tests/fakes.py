@@ -69,8 +69,10 @@ class Acquire:
 class Pool:
     def __init__(self, conn):
         self.conn = conn
+        self.acquire_timeouts: list[float | None] = []
 
-    def acquire(self):
+    def acquire(self, timeout=None):
+        self.acquire_timeouts.append(timeout)
         return Acquire(self.conn)
 
 

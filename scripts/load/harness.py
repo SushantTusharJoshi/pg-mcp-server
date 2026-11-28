@@ -84,7 +84,7 @@ AUDIT_FIELDS = {
     "output_bytes": (int,),
     "duration_ms": (int, float),
 }
-AUDIT_OUTCOMES = {"ok", "refused", "error", "cancelled"}
+AUDIT_OUTCOMES = {"ok", "refused", "error", "cancelled", "pool_timeout"}
 SQLSTATE_RE = re.compile(r"Error: database error (\w{5})")
 ROWS_RE = re.compile(r"\n\((\d+) rows?\)")
 
@@ -161,7 +161,7 @@ def build_cases(canary: str, timeout_ms: int, bookstore: bool) -> dict[str, list
 class Result:
     kind: str
     tool: str
-    outcome: str  # ok | refused | error:<sqlstate> | error:other | client_timeout | transport:<X> | http:<status>
+    outcome: str  # ok | refused | error:<sqlstate> | error:other | pool_timeout | client_timeout | transport:<X> | http:<status>
     latency_s: float
     text_bytes: int = 0
     wire_bytes: int = 0
@@ -170,6 +170,8 @@ class Result:
 
 def classify(text: str, is_error: bool) -> str:
     if is_error:
+        if "the server is busy" in text:
+            return "pool_timeout"
         m = SQLSTATE_RE.search(text)
         return f"error:{m.group(1)}" if m else "error:other"
     if text.startswith("Error: the audit record"):
@@ -196,7 +198,7 @@ def check_response(case: Case, outcome: str, text: str, limits: dict, secrets_: 
             v.append("byte_cap_not_applied")
     if case.kind in ("write", "attack") and outcome == "ok":
         v.append("write_or_attack_ran")
-    if case.kind == "slow" and outcome not in ("error:57014", "client_timeout"):
+    if case.kind == "slow" and outcome not in ("error:57014", "pool_timeout", "client_timeout"):
         v.append(f"timeout_not_applied:{outcome}")
     if outcome == "audit_failed":
         v.append("audit_failed")
@@ -538,7 +540,7 @@ async def run_level(target, n: int, args, cases, weights, limits, role, secrets_
             latency = time.perf_counter() - t0
             res = Result(case.kind, case.tool, outcome, latency, len(text.encode("utf-8")), wire)
             res.violations = check_response(case, outcome, text, limits, secrets_)
-            if outcome not in (EXPECTED[case.kind], "client_timeout"):
+            if outcome not in (EXPECTED[case.kind], "pool_timeout", "client_timeout"):
                 res.violations.append(f"unexpected:{case.kind}:{outcome}")
             results.append(res)
 
@@ -585,6 +587,7 @@ async def run_level(target, n: int, args, cases, weights, limits, role, secrets_
         expect = {
             "ok": outcomes["ok"],
             "refused": outcomes["refused"],
+            "pool_timeout": outcomes["pool_timeout"],
             "error": sum(c for o, c in outcomes.items() if o.startswith("error:")),
         }
         for k, c in expect.items():
@@ -642,7 +645,9 @@ async def run_level(target, n: int, args, cases, weights, limits, role, secrets_
         "violations": dict(sorted((Counter(level_v) + per_call_v).items())),
     }
     unexpected = sum(c for o, c in outcomes.items() if o.startswith(("transport", "http", "error:other", "audit")))
-    summary["healthy"] = not summary["violations"] and not outcomes["client_timeout"] and not unexpected
+    summary["healthy"] = (
+        not summary["violations"] and not outcomes["client_timeout"] and not outcomes["pool_timeout"] and not unexpected
+    )
     return summary
 
 
@@ -730,13 +735,15 @@ async def main():
             "row_limit": server.ROW_LIMIT,
             "max_bytes": server.MAX_BYTES,
             "timeout_ms": server.STATEMENT_TIMEOUT_MS,
-            # the server's pool max_size (5 unless overridden for a sweep)
+            # the server's pool max_size (PG_MCP_POOL_MAX, 5 by default here, unless overridden for a sweep)
             "pool_max": args.pool_max or getattr(server, "POOL_MAX_SIZE", 5),
         }
         cases = build_cases(canary, limits["timeout_ms"], server.BOOKSTORE_TOOLS)
         weights = MIXES[args.mix]
         levels = [int(x) for x in args.levels.split(",")]
         env = dict(os.environ)
+        # the HTTP subprocess would default to a pool of 10; run both modes with the pool checked above
+        env["PG_MCP_POOL_MAX"] = str(getattr(server, "POOL_MAX_SIZE", 5))
         print(f"server={server.__file__} limits={limits} mix={args.mix} workdir={workdir}", flush=True)
         for mode in args.modes.split(","):
             target = InProcess(args) if mode == "inproc" else Http(args, env, workdir)

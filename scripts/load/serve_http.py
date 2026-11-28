@@ -1,7 +1,7 @@
 """Start the server in HTTP mode for the load harness, optionally with another pool size.
 
-The pool size is fixed at 5 in server.get_pool(). LOAD_POOL_MAX overrides it
-here (harness only) so the harness can compare pool sizes without a code change.
+The pool size comes from PG_MCP_POOL_MAX (the harness pins it to the in-process
+value). LOAD_POOL_MAX overrides it here (harness only) for a pool size sweep.
 """
 
 from __future__ import annotations
