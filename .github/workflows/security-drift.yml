@@ -6,6 +6,7 @@ name: Security drift
 # changed default privilege). Results go to one issue labelled `drift`.
 
 on:
+  # Schedules run from main only; GitHub can start a scheduled run late or skip one under load.
   schedule:
     - cron: "0 6 * * *" # 06:00 UTC
   workflow_dispatch:
