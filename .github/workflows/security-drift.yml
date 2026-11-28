@@ -8,7 +8,7 @@ name: Security drift
 on:
   # Schedules run from main only; GitHub can start a scheduled run late or skip one under load.
   schedule:
-    - cron: "7 6 * * *" # 06:00 UTC
+    - cron: "7 6 * * *" # 06:07 UTC
   workflow_dispatch:
     inputs:
       dry_run:
