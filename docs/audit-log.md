@@ -15,7 +15,7 @@ Code: [`src/pg_mcp/audit.py`](../src/pg_mcp/audit.py) (record and writer), `reda
 | `ts` | string | UTC time the record was written, ISO 8601 with milliseconds |
 | `tool` | string | `inspect_schema`, `query` or `search_books` |
 | `caller` | string | Token ID in HTTP mode, `stdio` otherwise |
-| `outcome` | string | `ok`, `refused` (blocked before the database), `error` (raised) or `cancelled` (the caller gave up first: a client timeout or an MCP cancel; the statement is stopped and nothing is returned) |
+| `outcome` | string | `ok`, `refused` (blocked before the database), `error` (raised), `cancelled` (the caller gave up first: a client timeout or an MCP cancel; the statement is stopped and nothing is returned) or `pool_timeout` (no pooled connection became free within `PG_MCP_POOL_ACQUIRE_TIMEOUT_S`; the SQL never ran and the agent gets a generic "server is busy" error) |
 | `sql` | string or null | The SQL with every literal replaced by `?` and comments removed; null when it could not be parsed |
 | `sql_sha256` | string or null | sha256 of the original SQL text, hex |
 | `sql_unparsed` | bool | true when sqlglot could not parse the SQL, so only the hash is stored |

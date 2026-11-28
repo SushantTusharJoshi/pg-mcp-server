@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import logging
+import math
 import os
 import re
 import time
@@ -75,8 +76,45 @@ AUDIT_FAILED = "Error: the audit record could not be written, so the result is w
 # an error response budgets for it to stay within MAX_BYTES
 TOOL_ERROR_PREFIX = "Error executing tool {}: "
 
-POOL_MIN_SIZE = 1
-POOL_MAX_SIZE = 5
+# Pool size: stdio serves one agent, HTTP serves many (docs/load/concurrency-2026-11-28.md)
+POOL_MAX_DEFAULT = {"stdio": 5, "http": 10}
+POOL_MAX_LIMIT = 50
+POOL_ACQUIRE_TIMEOUT_DEFAULT_S = 10.0
+POOL_BUSY = "Error: the server is busy, no database connection became free in time. Try again shortly."
+
+
+def _int_setting(name: str, default: int, low: int, high: int) -> int:
+    """A whole number from low to high; unset or empty means the default, anything else is an error."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    if not re.fullmatch(r"[0-9]+", raw) or not low <= int(raw) <= high:
+        raise ValueError(f"{name} must be a whole number from {low} to {high}")
+    return int(raw)
+
+
+def _pool_config() -> tuple[int, int, float]:
+    """(min size, max size, acquire timeout in seconds) from PG_MCP_POOL_*; the max default depends on the transport."""
+    transport = "http" if os.getenv("PG_MCP_TRANSPORT") == "http" else "stdio"
+    max_size = _int_setting("PG_MCP_POOL_MAX", POOL_MAX_DEFAULT[transport], 1, POOL_MAX_LIMIT)
+    min_size = _int_setting("PG_MCP_POOL_MIN", 1, 0, POOL_MAX_LIMIT)
+    if min_size > max_size:
+        raise ValueError(f"PG_MCP_POOL_MIN ({min_size}) must not exceed PG_MCP_POOL_MAX ({max_size})")
+
+    raw = (os.getenv("PG_MCP_POOL_ACQUIRE_TIMEOUT_S") or "").strip()
+    timeout = POOL_ACQUIRE_TIMEOUT_DEFAULT_S
+    if raw:
+        try:
+            timeout = float(raw)
+        except ValueError:
+            timeout = math.nan
+        # a positive, finite wait: never queue forever
+        if not (math.isfinite(timeout) and timeout > 0):
+            raise ValueError("PG_MCP_POOL_ACQUIRE_TIMEOUT_S must be a number of seconds greater than 0")
+    return min_size, max_size, timeout
+
+
+POOL_MIN_SIZE, POOL_MAX_SIZE, POOL_ACQUIRE_TIMEOUT_S = _pool_config()
 
 BLOCKED_KEYWORDS = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|EXECUTE)\b",
@@ -86,6 +124,10 @@ BLOCKED_KEYWORDS = re.compile(
 _pool: asyncpg.Pool | None = None
 _pool_lock: asyncio.Lock | None = None
 _pool_lock_loop: asyncio.AbstractEventLoop | None = None
+
+
+class PoolTimeout(Exception):
+    """No pooled connection became free within POOL_ACQUIRE_TIMEOUT_S."""
 
 
 class QueryError(ToolError):
@@ -154,6 +196,10 @@ class _Call:
             self._audit("cancelled", "")
 
     def fail(self, exc: Exception) -> NoReturn:
+        if isinstance(exc, PoolTimeout):
+            # overload: a fixed message, nothing about the pool or the database
+            self._audit("pool_timeout", POOL_BUSY)
+            raise ToolError(POOL_BUSY) from None
         if isinstance(exc, asyncpg.PostgresError):
             sqlstate = getattr(exc, "sqlstate", None)
             # Postgres messages can quote row values (a 300 kB bad value comes back whole),
@@ -185,6 +231,22 @@ async def get_pool() -> asyncpg.Pool:
             if _pool is None:
                 _pool = await asyncpg.create_pool(**PG_CONFIG, min_size=POOL_MIN_SIZE, max_size=POOL_MAX_SIZE)
     return _pool
+
+
+class _Pooled:
+    """`async with _Pooled() as conn`: a pooled connection, or PoolTimeout after POOL_ACQUIRE_TIMEOUT_S."""
+
+    async def __aenter__(self):
+        pool = await get_pool()
+        self._acquire = pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S)
+        try:
+            return await self._acquire.__aenter__()
+        except asyncio.TimeoutError:
+            # only the wait for a connection; a timeout inside the call is not caught here
+            raise PoolTimeout() from None
+
+    async def __aexit__(self, *exc):
+        return await self._acquire.__aexit__(*exc)
 
 
 TABLES_SQL = """
@@ -252,8 +314,7 @@ async def inspect_schema(table_name: str | None = None, ctx: Context | None = No
     call = _Call("inspect_schema", TABLES_SQL if table_name is None else COLUMNS_SQL, int(table_name is not None), ctx)
     try:
         # STEP: catalog queries the server wrote; the table name is only ever a bound $1
-        pool = await get_pool()
-        async with pool.acquire() as conn:
+        async with _Pooled() as conn:
             # DECISION: no table name -> list tables (information_schema hides ungranted ones)
             if table_name is None:
                 rows = await conn.fetch(TABLES_SQL)
@@ -326,8 +387,7 @@ async def query(
         return call.refuse(f"Error: query refused: {reason}.")
 
     try:
-        pool = await get_pool()
-        async with pool.acquire() as conn:
+        async with _Pooled() as conn:
             # STEP: read-only transaction + timeout, so Postgres itself rejects writes and long runs
             async with conn.transaction(readonly=True):
                 await conn.execute(f"SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}")
@@ -435,8 +495,7 @@ async def search_books(
     # STEP: values travel as bind parameters
     call = _Call("search_books", sql, len(params), ctx)
     try:
-        pool = await get_pool()
-        async with pool.acquire() as conn:
+        async with _Pooled() as conn:
             rows = await conn.fetch(sql, *params)
     except asyncio.CancelledError:
         call.cancelled()

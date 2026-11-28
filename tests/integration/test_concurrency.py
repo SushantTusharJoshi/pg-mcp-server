@@ -94,3 +94,30 @@ def test_wide_database_error_stays_within_byte_cap(_audit_to_tmp):
     text = asyncio.run(go())
     assert "database error 22P02" in text
     assert len(text.encode("utf-8")) <= server.MAX_BYTES
+
+
+def test_pool_timeout_fails_cleanly_and_is_audited(monkeypatch, _audit_to_tmp):
+    """One pooled connection held by a slow query: the next call gets the generic busy error, not a queue."""
+    monkeypatch.setattr(server, "POOL_MIN_SIZE", 1)
+    monkeypatch.setattr(server, "POOL_MAX_SIZE", 1)
+    monkeypatch.setattr(server, "POOL_ACQUIRE_TIMEOUT_S", 0.3)
+
+    async def go():
+        server._pool = None
+        try:
+            holder = asyncio.create_task(server.query("SELECT pg_sleep(1.5), 1 AS held"))
+            await asyncio.sleep(0.3)  # the holder has the only connection
+            with pytest.raises(ToolError) as info:
+                await server.mcp.call_tool("query", {"sql": "SELECT 'canary-busy' AS c"})
+            return str(info.value), await holder
+        finally:
+            await server.close_pool()
+
+    text, held = asyncio.run(go())
+    assert text == server.TOOL_ERROR_PREFIX.format("query") + server.POOL_BUSY
+    assert "(1 row)" in held
+    records = [json.loads(line) for line in _audit_to_tmp.read_text().splitlines()]
+    assert [r["outcome"] for r in records] == ["pool_timeout", "ok"]
+    assert records[0]["caller"] == "stdio"
+    assert 300 <= records[0]["duration_ms"] < 1500
+    assert "canary-busy" not in _audit_to_tmp.read_text()
