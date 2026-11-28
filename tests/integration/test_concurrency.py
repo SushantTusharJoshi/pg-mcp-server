@@ -60,16 +60,20 @@ def test_cancelled_query_is_audited_and_stopped(_audit_to_tmp):
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            await asyncio.sleep(0.3)
-            return await _admin(
-                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 AND state = 'active'",
-                server.PG_CONFIG["user"],
-            )
+            # the statement must stop well before pg_sleep(3) would end on its own
+            for _ in range(30):
+                active = (await _admin(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 AND state = 'active'",
+                    server.PG_CONFIG["user"],
+                ))[0][0]
+                if active == 0:
+                    break
+                await asyncio.sleep(0.05)
+            return active
         finally:
             await server.close_pool()
 
-    active = asyncio.run(go())
-    assert active[0][0] == 0
+    assert asyncio.run(go()) == 0
     records = [json.loads(line) for line in _audit_to_tmp.read_text().splitlines()]
     assert [r["outcome"] for r in records] == ["cancelled"]
     assert "canary-cancel" not in _audit_to_tmp.read_text()
