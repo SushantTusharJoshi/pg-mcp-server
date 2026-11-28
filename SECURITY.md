@@ -47,12 +47,22 @@ An internal source review of commit `02651e0` found:
 
 Found while building the corpus for this change and fixed in the same series: `pg_logical_emit_message` was executable by PUBLIC and writes to the WAL from a read-only transaction (now revoked); `GRANT ... ON ALL TABLES` plus default privileges made every future table readable (now three explicit grants).
 
+## Concurrency findings from Nov 28, 2026
+
+A stress test of `67d03f8` with 1 to 400 simultaneous callers, in-process and over HTTP ([`scripts/load/harness.py`](scripts/load/harness.py), report in [`docs/load/concurrency-2026-11-28.md`](docs/load/concurrency-2026-11-28.md)) found:
+
+| Finding | Status |
+|---|---|
+| `get_pool` checked `_pool is None` and then awaited `create_pool`, so concurrent first calls each opened their own pool. N callers on a cold server held up to N x 5 connections for the life of the process; from about 100 callers Postgres ran out of slots and most calls failed with SQLSTATE 53300 | Fixed: pool creation runs under a lock. Tests: [`test_concurrency.py::test_concurrent_first_calls_share_one_pool`](tests/test_concurrency.py), [`integration/test_concurrency.py::test_cold_start_burst_stays_within_the_pool`](tests/integration/test_concurrency.py) |
+| A call cancelled mid-flight (an agent's client timeout, an MCP cancel) left no audit record: `CancelledError` is not an `Exception` | Fixed: such a call is recorded with `outcome: "cancelled"`. Tests: `test_cancelled_call_is_audited`, `test_cancel_during_release_writes_one_record`, `test_cancelled_query_is_audited_and_stopped` |
+| A database error quoting a large value (`SELECT repeat('x', 300000)::int`) reached the agent at `QUERY_MAX_BYTES` + 56 bytes: the error header and FastMCP's `Error executing tool ...` prefix were not counted | Fixed: the fenced message is cut to leave room for both. Tests: `test_database_error_response_stays_within_byte_cap`, `test_wide_database_error_stays_within_byte_cap` |
+
 ## Residual risks
 
 - Reads inside the allowlist are unrestricted. The agent can read every row and column of `authors`, `genres` and `books`. Grant columns or use views if that is too much.
 - The fence is a label. It tells a model which text is data; it cannot force the model to ignore instructions in that text.
 - Memory: the byte cap trims output, but one very large value (`SELECT repeat('x', 500000000)`) is still built by Postgres and received by the server before trimming. The statement timeout bounds time, not memory.
-- Load: a query can use a lot of database CPU for up to `STATEMENT_TIMEOUT_MS`, across up to 5 pooled connections. There is no rate limit.
+- Load: a query can use a lot of database CPU for up to `STATEMENT_TIMEOUT_MS`, across up to 5 pooled connections. There is no rate limit. Callers beyond 5 wait for a connection with no bound on the wait, so five slow queries hold the whole server for `STATEMENT_TIMEOUT_MS`; over HTTP a client that disconnects does not cancel its call. Measured limits and settings: [`docs/load/concurrency-2026-11-28.md`](docs/load/concurrency-2026-11-28.md).
 - The parser's function denylist cannot be complete. Layers 3 and 4 are the boundary; the denylist only improves refusals.
 - sqlglot may refuse valid Postgres it cannot parse (fails closed), and accepting SQL is not a proof that it is safe.
 - The audit record is written after the query runs. When the write fails, the result is withheld, but the query has already executed.
