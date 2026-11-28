@@ -432,10 +432,16 @@ async def sampler(target, role: str, inflight: dict, samples: list, stop: asynci
     conn = await asyncpg.connect(ADMIN_DSN)
     try:
         proc = psutil.Process(target.pid()) if target.pid() else None
+        me = psutil.Process()
+        for p in {proc, me} - {None}:
+            p.cpu_percent()  # first call primes the counter
         while not stop.is_set():
             row = dict((await conn.fetch(ACTIVITY_SQL, role))[0])
             row["oldest_active_s"] = float(row["oldest_active_s"])
             row["rss_mb"] = proc.memory_info().rss / 1e6 if proc else 0
+            # 100 = one core busy; in-process, server and callers are the same process
+            row["server_cpu"] = proc.cpu_percent() if proc else 0
+            row["harness_cpu"] = me.cpu_percent() if proc is not me else 0
             row["inflight"] = inflight["n"]
             row.update(target.pool_stats())
             samples.append(row)
@@ -627,6 +633,8 @@ async def run_level(target, n: int, args, cases, weights, limits, role, secrets_
         "acquire_wait_p50_ms": round(pct(waits, 0.5) * 1000, 1),
         "acquire_wait_p95_ms": round(pct(waits, 0.95) * 1000, 1),
         "acquire_wait_max_ms": round(max(waits, default=0) * 1000, 1),
+        "server_cpu_avg_pct": round(sum(s["server_cpu"] for s in samples) / len(samples)) if samples else 0,
+        "harness_cpu_avg_pct": round(sum(s["harness_cpu"] for s in samples) / len(samples)) if samples else 0,
         "rss_start_mb": round(rss[0], 1) if rss else 0,
         "rss_max_mb": round(max(rss), 1) if rss else 0,
         "max_text_bytes": max((r.text_bytes for r in results), default=0),
