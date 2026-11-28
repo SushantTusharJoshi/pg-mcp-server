@@ -71,6 +71,12 @@ MAX_BYTES = max(int(os.getenv("QUERY_MAX_BYTES", "200000")), 1024)
 
 AUDIT = AuditLog()
 AUDIT_FAILED = "Error: the audit record could not be written, so the result is withheld."
+# FastMCP puts this in front of a raised tool error before the agent sees it, so
+# an error response budgets for it to stay within MAX_BYTES
+TOOL_ERROR_PREFIX = "Error executing tool {}: "
+
+POOL_MIN_SIZE = 1
+POOL_MAX_SIZE = 5
 
 BLOCKED_KEYWORDS = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|EXECUTE)\b",
@@ -78,6 +84,8 @@ BLOCKED_KEYWORDS = re.compile(
 )
 
 _pool: asyncpg.Pool | None = None
+_pool_lock: asyncio.Lock | None = None
+_pool_lock_loop: asyncio.AbstractEventLoop | None = None
 
 
 class QueryError(ToolError):
@@ -111,8 +119,10 @@ class _Call:
         self.param_count = param_count
         self.ctx = ctx
         self.started = time.perf_counter()
+        self.recorded = False
 
     def _audit(self, outcome: str, text: str, rows: int = 0, sqlstate: str | None = None) -> bool:
+        self.recorded = True
         record = build_record(
             tool=self.tool,
             sql=self.sql,
@@ -138,21 +148,42 @@ class _Call:
         text = untrusted_block(body, MAX_BYTES) if from_db else truncate_utf8(body, MAX_BYTES)
         return text if self._audit("ok", text, rows) else AUDIT_FAILED
 
+    def cancelled(self) -> None:
+        """The caller went away first (client timeout, MCP cancel): record it, unless already recorded."""
+        if not self.recorded:
+            self._audit("cancelled", "")
+
     def fail(self, exc: Exception) -> NoReturn:
         if isinstance(exc, asyncpg.PostgresError):
             sqlstate = getattr(exc, "sqlstate", None)
-            # Postgres messages can quote row values, so they are fenced too
-            text = f"Error: database error {sqlstate}\n" + untrusted_block(str(exc), MAX_BYTES)
+            # Postgres messages can quote row values (a 300 kB bad value comes back whole),
+            # so they are fenced and cut to fit MAX_BYTES together with both prefixes
+            head = f"Error: database error {sqlstate}\n"
+            budget = MAX_BYTES - len(head.encode("utf-8")) - len(TOOL_ERROR_PREFIX.format(self.tool).encode("utf-8"))
+            text = head + untrusted_block(str(exc), budget)
             self._audit("error", text, sqlstate=sqlstate)
             raise QueryError(text, sqlstate) from None
         self._audit("error", f"Error: {exc.__class__.__name__}")
         raise exc
 
 
+def _pool_creation_lock() -> asyncio.Lock:
+    """One lock per event loop: an asyncio.Lock cannot be shared across loops."""
+    global _pool_lock, _pool_lock_loop
+    loop = asyncio.get_running_loop()
+    if _pool_lock is None or _pool_lock_loop is not loop:
+        _pool_lock, _pool_lock_loop = asyncio.Lock(), loop
+    return _pool_lock
+
+
 async def get_pool() -> asyncpg.Pool:
     global _pool
     if _pool is None:
-        _pool = await asyncpg.create_pool(**PG_CONFIG, min_size=1, max_size=5)
+        # Without the lock, N concurrent first calls each saw None and each opened a pool:
+        # N x POOL_MAX_SIZE connections, leaked for the life of the process (docs/load/)
+        async with _pool_creation_lock():
+            if _pool is None:
+                _pool = await asyncpg.create_pool(**PG_CONFIG, min_size=POOL_MIN_SIZE, max_size=POOL_MAX_SIZE)
     return _pool
 
 
@@ -236,6 +267,9 @@ async def inspect_schema(table_name: str | None = None, ctx: Context | None = No
             if not cols:
                 return call.ok(f"Table '{table_name}' not found.", rows=0, from_db=False)
             constraints = await conn.fetch(CONSTRAINTS_SQL, table_name)
+    except asyncio.CancelledError:
+        call.cancelled()
+        raise
     except Exception as exc:
         call.fail(exc)
 
@@ -316,6 +350,9 @@ async def query(
                         truncated = f"{MAX_BYTES} byte limit"
                         break
                     lines.append(line)
+    except asyncio.CancelledError:
+        call.cancelled()
+        raise
     except Exception as exc:
         call.fail(exc)
 
@@ -401,6 +438,9 @@ async def search_books(
         pool = await get_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(sql, *params)
+    except asyncio.CancelledError:
+        call.cancelled()
+        raise
     except Exception as exc:
         call.fail(exc)
 

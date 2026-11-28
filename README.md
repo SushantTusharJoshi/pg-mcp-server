@@ -139,6 +139,8 @@ Read-only is a property of the database role and the transaction, so it does not
 
 The SQL containment corpus ([tests/sql_corpus.py](tests/sql_corpus.py)) runs in CI against a real `postgres:16` service container seeded from `seed/init.sql` (`integration` job in [ci.yml](.github/workflows/ci.yml)); the job fails if any case gets through. The same job then loads [seed/sample_clinic.sql](seed/sample_clinic.sql) into a second database and runs [test_generic_clinic.py](tests/integration/test_generic_clinic.py) in generic mode: write refusals, the read-only transaction, the role's grants and revokes, the timeout, both caps and the audit record, on a schema the code has never seen.
 
+Under concurrency (1 to 400 simultaneous callers, in-process and over HTTP) the same guarantees were checked by [scripts/load/harness.py](scripts/load/harness.py); method, results, the breaking point and recommended settings are in [docs/load/concurrency-2026-11-28.md](docs/load/concurrency-2026-11-28.md).
+
 Residual risks, in short: the agent can read every row of the granted tables; the fence is a label, not enforcement; one huge value is built in memory before the byte cap trims it; there is no rate limit; HTTP tokens are static; in stdio mode the only identity is the local OS user; Amazon RDS is untested. The full threat model, the Nov 4 audit findings and their status, and how to report a vulnerability are in [SECURITY.md](SECURITY.md).
 
 ### Monitoring
@@ -193,7 +195,7 @@ Each point below has a test in [tests/test_http_auth.py](tests/test_http_auth.py
 
 ## Audit log
 
-Every tool call appends one JSON line to `PG_MCP_AUDIT_LOG` (default `./pg-mcp-audit.jsonl`, created `0600`), refusals and errors included ([audit.py](src/pg_mcp/audit.py); `test_every_tool_writes_a_record`, `test_refusal_is_recorded`, `test_audit_file_is_private` in [tests/test_audit.py](tests/test_audit.py)). An example record (illustrative values):
+Every tool call appends one JSON line to `PG_MCP_AUDIT_LOG` (default `./pg-mcp-audit.jsonl`, created `0600`), refusals, errors and cancelled calls included ([audit.py](src/pg_mcp/audit.py); `test_every_tool_writes_a_record`, `test_refusal_is_recorded`, `test_audit_file_is_private` in [tests/test_audit.py](tests/test_audit.py)). An example record (illustrative values):
 
 ```json
 {"ts":"2026-11-27T15:04:12.381+00:00","tool":"query","caller":"stdio","outcome":"ok","sql":"SELECT title FROM books WHERE isbn = ? AND title ILIKE $1","sql_sha256":"5b0c...e1","sql_unparsed":false,"param_count":1,"rows":1,"output_bytes":243,"duration_ms":3.71}

@@ -14,7 +14,7 @@ Log the shape of the query, not its values. Parse the SQL and replace every lite
 
 ```mermaid
 flowchart TD
-    A["tool call finished: ok, refused or error"] --> B["ts, tool, caller, outcome"]
+    A["tool call finished: ok, refused, error or cancelled"] --> B["ts, tool, caller, outcome"]
     B --> C{"SQL for this call?"}
     C -- no --> E["sql null"]
     C -- yes --> D["sqlglot: literals to ?, comments dropped, re-tokenize"]
@@ -33,6 +33,7 @@ flowchart TD
 ## Slips (what changed)
 
 - There was no audit trail. Now every tool call writes one line, refusals and errors included. Test: `tests/test_audit.py::test_every_tool_writes_a_record`.
+- A call cancelled mid-flight (an agent's client timeout, an MCP cancel) raised `CancelledError`, which `except Exception` does not catch, so it left no line. Found under load, where agents give up on queued calls. Now it writes `outcome: "cancelled"`, at most one line per call. Tests: `tests/test_concurrency.py::test_cancelled_call_is_audited`, `test_cancel_during_release_writes_one_record`.
 - The first draft only blanked plain strings and numbers. `$$dollar$$`, `E''`, `U&''`, bit and hex strings and `INTERVAL '17 days'` are separate node types in sqlglot, so they are listed explicitly, and a token re-check refuses anything that slips through. Test: `test_redaction_blanks_every_literal_kind`.
 
 ## Interviewer questions
