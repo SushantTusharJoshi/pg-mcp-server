@@ -4,6 +4,8 @@ Question: with many agents calling the MCP tools at once, do the guarantees stil
 
 Short answer. On `main` (`67d03f8`) three guarantees broke under concurrency. The 5-connection pool limit failed from 5 callers. From about 100 callers Postgres ran out of connection slots and two thirds of calls failed. Calls that an agent gave up on left no audit line. Database errors went past the byte cap. All three are fixed in this PR, each with a regression test. With the fixes, every guarantee held at every level up to 400 simultaneous callers, in-process and over HTTP. Overload now shows up as queueing for one of the 5 pooled connections: latency grows linearly with callers, nothing errors, and the server is back to single-caller latency as soon as load drops. With the default settings and a mix where 5% of calls are slow, the first agent timeouts (30 s) come at 200 callers in-process and 400 over HTTP.
 
+After this test (PR #13), the pool became configurable (`PG_MCP_POOL_MAX`, default 5 for stdio and 10 for HTTP) and a call that waits longer than `PG_MCP_POOL_ACQUIRE_TIMEOUT_S` (default 10 s) for a connection now fails with `Error: the server is busy, ...` and an audit line `outcome: "pool_timeout"` instead of queueing. Every number below was measured before that change, with a pool of 5 in both modes and no acquire timeout, so "nothing errors" describes that build.
+
 ## Method
 
 Harness: [`scripts/load/harness.py`](../../scripts/load/harness.py). It is a local tool and is not run by CI.
@@ -131,7 +133,7 @@ With the fixes, nothing fails. The server queues, and overload means agents star
 
 ### Pool size (HTTP, default mix, fixed code)
 
-The pool size is fixed at 5 in `server.py` (now the constant `POOL_MAX_SIZE`). For this sweep the harness overrode it (`--pool-max`).
+At the time of the test the pool size was fixed at 5 in `server.py`; it is now set with `PG_MCP_POOL_MAX`. For this sweep the harness overrode it (`--pool-max`).
 
 | pool | N | calls/s | p50 ms | p95 ms | p99 ms | agent timeouts | violations |
 |---|---|---|---|---|---|---|---|
@@ -174,7 +176,7 @@ With no slow calls, the pool stops being the limit: Postgres never had more than
 
 - Wire size over HTTP is about twice the byte cap. FastMCP sends a `str` result twice, in `content` and in `structuredContent: {"result": ...}`: a 160 kB capped text was 320 kB of JSON. The cap holds for the text, which is what it documents. If response size on the wire matters, register the tools with `structured_output=False`.
 - One value larger than the cap returns no data. For `SELECT repeat('w', 1000000)` the fence cuts at the last line break, which falls after the column header, so the agent gets the header and the truncation notice only. That is safe, but it is not helpful. The memory risk of building such a value is already listed in SECURITY.md.
-- Server memory is flat under load. Peak RSS grew by 15 to 52 MB from N=1 to N=400, mostly from more open requests (HTTP) and wide results in flight. The 101-row prefetch can hold up to 101 wide rows per call before the byte cap applies, and at most 5 calls do this at once.
+- Server memory is flat under load. Peak RSS grew by 15 to 52 MB from N=1 to N=400, mostly from more open requests (HTTP) and wide results in flight. The prefetch can hold up to `QUERY_ROW_LIMIT` + 1 (101 by default) wide rows per call before the byte cap applies, and at most `PG_MCP_POOL_MAX` calls (5 in this test) do this at once.
 
 ## Recommended settings
 
