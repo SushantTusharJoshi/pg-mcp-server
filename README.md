@@ -2,7 +2,7 @@
 
 Read-only PostgreSQL access for AI agents, enforced by the database. An MCP server with two generic tools that work on any Postgres you point it at through environment variables (inspect the schema, run one SELECT), plus a bookstore demo tool (search books) that `PG_MCP_BOOKSTORE_TOOLS=0` turns off ([server.py](src/pg_mcp/server.py)). The agent writes its own SQL, so the read-only guarantee lives in Postgres (a read-only transaction and a role that can only SELECT three tables, [seed/init.sql](seed/init.sql)), with Python checks in front that refuse early and explain why ([sql_guard.py](src/pg_mcp/sql_guard.py)). Ships with Docker Compose and seed data ([docker-compose.yml](docker-compose.yml)).
 
-CI on `main`: lint, unit tests, and the integration suite against a real `postgres:16` all pass ([run 46032659838](https://github.com/SushantTusharJoshi/pg-mcp-server/actions/runs/46032659838), [ci.yml](.github/workflows/ci.yml)).
+CI on `main`: lint, unit tests, and the integration suite against a real `postgres:16` all pass ([run 46215864035](https://github.com/SushantTusharJoshi/pg-mcp-server/actions/runs/46215864035) on `e82b2e0`, [ci.yml](.github/workflows/ci.yml)).
 
 ## Architecture
 
@@ -54,10 +54,10 @@ flowchart TB
   subgraph ci["CI: .github/workflows/ci.yml, every push to main and pull request"]
     direction TB
     lint["lint: ruff check src/ tests/"]
-    unit["test: pytest -m 'not integration'<br/>tests/test_sql_guard.py, test_server.py, test_output.py,<br/>test_audit.py, test_http_auth.py, test_query_cap.py, test_config.py,<br/>test_generic_mode.py"]
+    unit["test: pytest -m 'not integration'<br/>tests/test_sql_guard.py, test_server.py, test_output.py,<br/>test_audit.py, test_http_auth.py, test_query_cap.py, test_config.py,<br/>test_generic_mode.py, test_inspect_schema.py, test_concurrency.py"]
     svc[("postgres:16 service container")]
-    seed["psql -f seed/init.sql"]
-    integ["integration: pytest tests/integration<br/>test_containment.py runs the corpus in tests/sql_corpus.py<br/>test_privileges.py checks the GRANTs and REVOKEs"]
+    seed["scripts/run_integration.sh:<br/>psql -f seed/init.sql"]
+    integ["integration: pytest tests/integration<br/>test_containment.py runs the corpus in tests/sql_corpus.py<br/>test_privileges.py checks the GRANTs and REVOKEs<br/>test_concurrency.py: cold-start burst, cancel, wide error"]
     clinicseed["psql -f seed/sample_clinic.sql<br/>into a second database, clinic"]
     generic["generic mode: PG_MCP_INTEGRATION=clinic, PG_MCP_BOOKSTORE_TOOLS=0<br/>test_generic_clinic.py: same layers on another schema,<br/>real MCP stdio client"]
     svc --> seed --> integ
@@ -145,7 +145,7 @@ Residual risks, in short: the agent can read every row of the granted tables; th
 
 ### Monitoring
 
-The integration suites also run nightly at 06:00 UTC (and on demand) against `postgres:16` and `postgres:latest`, pulled fresh each time ([security-drift.yml](.github/workflows/security-drift.yml)). This catches a security regression from outside the repository, such as a new minor or major image or a changed default privilege. Both workflows call the same [scripts/run_integration.sh](scripts/run_integration.sh), so the checks cannot diverge. Each run writes a job summary with the server version and image digest. Any failure opens or updates one issue labelled `drift`, titled "Security drift detected", naming the image; a failure on `postgres:latest` alone is marked as a new major version. A clean run comments on that issue if it is open.
+The integration suites also run nightly at 06:07 UTC (and on demand; GitHub can start a scheduled run late) against `postgres:16` and `postgres:latest`, pulled fresh each time ([security-drift.yml](.github/workflows/security-drift.yml)). This catches a security regression from outside the repository, such as a new minor or major image or a changed default privilege. Both workflows call the same [scripts/run_integration.sh](scripts/run_integration.sh), so the checks cannot diverge. Each run writes a job summary with the server version and image digest. Any failure opens or updates one issue labelled `drift`, titled "Security drift detected", naming the image; a failure on `postgres:latest` alone is marked as a new major version. A clean run comments on that issue if it is open.
 
 ## Modes
 
@@ -231,7 +231,7 @@ PG_DATABASE=clinic PG_USER=clinic_readonly PG_PASSWORD=clinic_readonly PG_MCP_BO
 
 `inspect_schema()` then lists `appointments (10 rows)`, `clinicians (4 rows)`, `patients (6 rows)`; `billing_notes` is not listed and `query` on it fails with `42501` (permission denied). CI runs exactly this configuration through a real MCP stdio client ([test_generic_clinic.py `test_quick_start_over_stdio`](tests/integration/test_generic_clinic.py)).
 
-Tests (the same commands CI runs, [ci.yml](.github/workflows/ci.yml)):
+Tests (equivalent to what CI runs: the `test` job in [ci.yml](.github/workflows/ci.yml) and [scripts/run_integration.sh](scripts/run_integration.sh); export `POSTGRES_PASSWORD` from your `.env` first):
 
 ```bash
 pip install -e ".[dev]"
@@ -287,7 +287,7 @@ Other modules: [src/pg_mcp/sql_guard.py](src/pg_mcp/sql_guard.py) (sqlglot check
 
 Built by Sushant Joshi, an AI engineer who ships ML and LLM features with evidence:
 calibrated models, evaluation gates in CI, safe data access for agents, and AWS Bedrock
-where it adds safety or model choice. Every claim in this README links to code, a test,
+where it adds safety or model choice. Every technical claim in this README links to code, a test,
 a benchmark, a CI run or a live deployment.
 
 - AWS Certified Generative AI Developer - Professional

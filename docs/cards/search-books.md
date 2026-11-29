@@ -16,7 +16,7 @@ Build the SQL text only from fixed fragments and placeholders, and send every va
 flowchart TD
     A["search_term, min_rating?, in_stock?, limit"] --> B["clamp limit 1..50, escape % and _"]
     B --> C{"optional filters given?"}
-    C -- each one --> D["append 'col >= $n' and push the value"]
+    C -- each one --> D["append 'b.rating >= $n' or 'b.in_stock = $n' and push the value"]
     C -- none --> E["fixed SQL with placeholders only"]
     D --> E
     E --> F["run with bind parameters"]

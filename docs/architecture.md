@@ -48,10 +48,10 @@ flowchart TB
   subgraph ci["CI: .github/workflows/ci.yml, every push to main and pull request"]
     direction TB
     lint["lint: ruff check src/ tests/"]
-    unit["test: pytest -m 'not integration'<br/>tests/test_sql_guard.py, test_server.py, test_output.py,<br/>test_audit.py, test_http_auth.py, test_query_cap.py, test_config.py,<br/>test_generic_mode.py"]
+    unit["test: pytest -m 'not integration'<br/>tests/test_sql_guard.py, test_server.py, test_output.py,<br/>test_audit.py, test_http_auth.py, test_query_cap.py, test_config.py,<br/>test_generic_mode.py, test_inspect_schema.py, test_concurrency.py"]
     svc[("postgres:16 service container")]
-    seed["psql -f seed/init.sql"]
-    integ["integration: pytest tests/integration<br/>test_containment.py runs the corpus in tests/sql_corpus.py<br/>test_privileges.py checks the GRANTs and REVOKEs"]
+    seed["scripts/run_integration.sh:<br/>psql -f seed/init.sql"]
+    integ["integration: pytest tests/integration<br/>test_containment.py runs the corpus in tests/sql_corpus.py<br/>test_privileges.py checks the GRANTs and REVOKEs<br/>test_concurrency.py: cold-start burst, cancel, wide error"]
     clinicseed["psql -f seed/sample_clinic.sql<br/>into a second database, clinic"]
     generic["generic mode: PG_MCP_INTEGRATION=clinic, PG_MCP_BOOKSTORE_TOOLS=0<br/>test_generic_clinic.py: same layers on another schema,<br/>real MCP stdio client"]
     svc --> seed --> integ
