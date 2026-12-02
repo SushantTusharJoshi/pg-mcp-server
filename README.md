@@ -128,20 +128,21 @@ Read-only is a property of the database role and the transaction, so it does not
 |---|---|---|---|
 | Keyword blocklist | [server.py `BLOCKED_KEYWORDS`](src/pg_mcp/server.py) | Obvious DDL/DML and `COPY`, before a connection is used | [test_query_cap.py `test_blocked_keyword_never_reaches_the_database`](tests/test_query_cap.py) |
 | sqlglot parse | [sql_guard.py `check_sql`](src/pg_mcp/sql_guard.py) | More than one statement, anything but SELECT / WITH ... SELECT, data-modifying CTEs, `SELECT INTO`, `FOR UPDATE`, side-effect and dynamic-SQL functions, unparseable SQL | [tests/test_sql_guard.py](tests/test_sql_guard.py) |
-| `BEGIN READ ONLY` | [server.py `query`](src/pg_mcp/server.py) | Every write, including ones hidden from the first two layers | [test_containment.py `test_database_alone_rejects`](tests/integration/test_containment.py) |
+| `BEGIN READ ONLY` | [server.py `_read_only`](src/pg_mcp/server.py), used by every tool | Every write, including ones hidden from the first two layers | [test_containment.py `test_database_alone_rejects`](tests/integration/test_containment.py), [test_read_only_tools.py](tests/integration/test_read_only_tools.py) |
 | Role `mcp_readonly` | [seed/init.sql](seed/init.sql) | Tables outside `authors`, `genres`, `books`; sequences; `CREATE`/`TEMP`; `pg_terminate_backend`, `pg_cancel_backend`, `pg_notify`, `pg_logical_emit_message`; inherited roles | [tests/integration/test_privileges.py](tests/integration/test_privileges.py) |
 | Role `clinic_readonly` (generic mode) | [seed/sample_clinic.sql](seed/sample_clinic.sql) | The same grants and revokes on a second schema; the ungranted `billing_notes` is unreadable and unlisted | [tests/integration/test_generic_clinic.py](tests/integration/test_generic_clinic.py) |
-| Statement timeout | [server.py `query`](src/pg_mcp/server.py) | Long-running queries (`pg_sleep`) | [test_containment.py `test_pg_sleep_is_cancelled_by_statement_timeout`](tests/integration/test_containment.py) |
+| Statement timeout | [server.py `_read_only`](src/pg_mcp/server.py), used by every tool | Long-running queries (`pg_sleep`) | [test_containment.py `test_pg_sleep_is_cancelled_by_statement_timeout`](tests/integration/test_containment.py), [test_read_only_tools.py](tests/integration/test_read_only_tools.py) |
 | Row cap and byte cap | [server.py `query`](src/pg_mcp/server.py), [output.py](src/pg_mcp/output.py) | Huge results, `LIMIT ALL`, trailing `--`, wide rows | [test_containment.py `test_limit_bypass_attempts_stay_capped`](tests/integration/test_containment.py), [tests/test_query_cap.py](tests/test_query_cap.py), [tests/test_output.py](tests/test_output.py) |
 | Untrusted-data fence | [output.py `untrusted_block`](src/pg_mcp/output.py) | Database text passing as instructions; a row faking the end of the block | [test_output.py `test_a_row_cannot_close_the_fence`](tests/test_output.py) |
-| Audit log | [audit.py](src/pg_mcp/audit.py) | Calls without a record; values leaking into the record | [tests/test_audit.py](tests/test_audit.py) |
-| HTTP bearer tokens | [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py) | Unauthenticated requests (401), tools outside a token's list (403) | [tests/test_http_auth.py](tests/test_http_auth.py) |
+| Audit log | [audit.py](src/pg_mcp/audit.py) | Calls without a record; values leaking into the record; with `PG_MCP_AUDIT_HMAC_KEY`, edited, deleted or reordered records going unnoticed; a file growing without bound (size rotation) | [tests/test_audit.py](tests/test_audit.py), [tests/test_audit_integrity.py](tests/test_audit_integrity.py) |
+| HTTP bearer tokens | [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py), [http_app.py `filter_tools_list_per_token`](src/pg_mcp/http_app.py) | Unauthenticated requests (401), tools outside a token's list (403); `tools/list` shows a token only its tools | [tests/test_http_auth.py](tests/test_http_auth.py) |
+| HTTP rate limit | [ratelimit.py](src/pg_mcp/ratelimit.py), [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py) | One token or one unauthenticated address flooding the server (429 with `Retry-After`, audited) | [tests/test_rate_limit.py](tests/test_rate_limit.py) |
 
 The SQL containment corpus ([tests/sql_corpus.py](tests/sql_corpus.py)) runs in CI against a real `postgres:16` service container seeded from `seed/init.sql` (`integration` job in [ci.yml](.github/workflows/ci.yml)); the job fails if any case gets through. The same job then loads [seed/sample_clinic.sql](seed/sample_clinic.sql) into a second database and runs [test_generic_clinic.py](tests/integration/test_generic_clinic.py) in generic mode: write refusals, the read-only transaction, the role's grants and revokes, the timeout, both caps and the audit record, on a schema the code has never seen.
 
 Under concurrency (1 to 400 simultaneous callers, in-process and over HTTP) the same guarantees were checked by [scripts/load/harness.py](scripts/load/harness.py); method, results, the breaking point and recommended settings are in [docs/load/concurrency-2026-11-28.md](docs/load/concurrency-2026-11-28.md).
 
-Residual risks, in short: the agent can read every row of the granted tables; the fence is a label, not enforcement; one huge value is built in memory before the byte cap trims it; there is no rate limit; HTTP tokens are static; in stdio mode the only identity is the local OS user; Amazon RDS is untested. The full threat model, the Nov 4 audit findings and their status, and how to report a vulnerability are in [SECURITY.md](SECURITY.md).
+Residual risks, in short: the agent can read every row of the granted tables; the fence is a label, not enforcement; one huge value is built in memory before the byte cap trims it; the HTTP rate limit is per process and stdio has none; HTTP tokens are static; in stdio mode the only identity is the local OS user; Amazon RDS is untested. The full threat model, the Nov 4 audit findings and their status, and how to report a vulnerability are in [SECURITY.md](SECURITY.md).
 
 ### Monitoring
 
@@ -189,6 +190,8 @@ In generic mode (`PG_MCP_BOOKSTORE_TOOLS=0`) list only `query` and `inspect_sche
 Each point below has a test in [tests/test_http_auth.py](tests/test_http_auth.py):
 
 - Missing or wrong token: `401` (`test_missing_token_is_401`, `test_wrong_token_is_401`). A `tools/call` for a tool outside the token's list: `403` (`test_disallowed_tool_is_403`, `test_batch_with_a_disallowed_tool_is_403`).
+- Rate limit, in process memory: over `PG_MCP_RATE_LIMIT_PER_MIN` requests a minute for one token (default 120), or `PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN` for one client address without a valid token (default 10), the answer is `429` with `Retry-After` and an audit record `outcome: "rate_limited"`, checked before `401` and `403` ([ratelimit.py](src/pg_mcp/ratelimit.py), tests in [tests/test_rate_limit.py](tests/test_rate_limit.py)). Each server process keeps its own count, and behind a proxy all clients without a token share the proxy's address: `X-Forwarded-For` is ignored (uvicorn runs with `proxy_headers=False`, test: [tests/test_proxy_headers.py](tests/test_proxy_headers.py)).
+- `tools/list` shows each token only the tools it may call (`test_tools_list_differs_per_token`); the list is a convenience, the `403` above is the check (`test_unlisted_tools_are_still_refused`).
 - Tokens are compared in constant time (`test_compare_is_constant_time_and_checks_every_entry`), never logged (`test_tokens_never_logged`), never echoed in errors (`test_error_responses_do_not_echo_the_token`); the token ID is recorded as the audit caller (`test_allowed_tool_runs_and_audit_names_the_token`).
 - Binds `127.0.0.1` by default (`test_default_bind_is_loopback`; `PG_MCP_HTTP_HOST`, `PG_MCP_HTTP_PORT`). For any other bind, set `PG_MCP_ALLOWED_HOSTS` ([http_app.py](src/pg_mcp/http_app.py) turns on the Host-header check) and put a TLS proxy in front.
 - This is a static-token simplification of the OAuth 2.1-based authorization that the MCP specification describes for HTTP. It suits one operator with a few known clients ([SECURITY.md](SECURITY.md#http-mode-is-a-simplification)).
@@ -245,24 +248,30 @@ PG_MCP_INTEGRATION=clinic PG_MCP_BOOKSTORE_TOOLS=0 PG_DATABASE=clinic PG_USER=cl
 
 ### Configuration
 
-Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp/http_app.py) and [audit.py](src/pg_mcp/audit.py). The connection defaults, libpq fallbacks and `PG_SSLMODE` are tested in [tests/test_config.py](tests/test_config.py), the byte cap default in [test_output.py `test_default_byte_cap`](tests/test_output.py), `PG_MCP_BOOKSTORE_TOOLS` in [tests/test_generic_mode.py](tests/test_generic_mode.py), the pool settings in [tests/test_config.py](tests/test_config.py) and the acquire timeout in [tests/test_concurrency.py](tests/test_concurrency.py) and [tests/integration/test_concurrency.py](tests/integration/test_concurrency.py).
+Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp/http_app.py) and [audit.py](src/pg_mcp/audit.py). The connection defaults, libpq fallbacks and `PG_SSLMODE` are tested in [tests/test_config.py](tests/test_config.py), the byte cap default in [test_output.py `test_default_byte_cap`](tests/test_output.py), `PG_MCP_BOOKSTORE_TOOLS` in [tests/test_generic_mode.py](tests/test_generic_mode.py), the pool settings, `QUERY_ROW_LIMIT` and `STATEMENT_TIMEOUT_MS` in [tests/test_config.py](tests/test_config.py) and the acquire timeout in [tests/test_concurrency.py](tests/test_concurrency.py) and [tests/integration/test_concurrency.py](tests/integration/test_concurrency.py).
 
 | Variable | Default | Description |
 |---|---|---|
 | `PG_HOST`, `PG_PORT`, `PG_DATABASE`, `PG_USER`, `PG_PASSWORD` | `localhost`, `5432`, `bookstore`, `mcp_readonly`, `mcp_readonly` | Connection; the libpq names `PGHOST`, `PGPORT`, ... are used when these are unset |
 | `PG_MCP_BOOKSTORE_TOOLS` | `1` (on) | Register the bookstore demo tool `search_books`. Set `0` (also `false`, `no`, `off`) for any other database; `inspect_schema` and `query` are always registered. Any other value stops startup |
 | `PG_SSLMODE` | unset | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`; passed to asyncpg (`PGSSLROOTCERT` for the CA) |
-| `QUERY_ROW_LIMIT` | `100` | Max rows per `query` (hard cap 500) |
+| `QUERY_ROW_LIMIT` | `100` | Max rows per `query`; a whole number of at least 1, and values above 500 are capped at 500. Zero, a negative number or any other value stops startup (zero or below used to turn the cap off) |
 | `QUERY_MAX_BYTES` | `200000` | Max bytes per tool response, with a truncation notice (floor 1024) |
-| `STATEMENT_TIMEOUT_MS` | `5000` | Statement timeout for `query` |
+| `STATEMENT_TIMEOUT_MS` | `5000` | Statement timeout for every tool (`query`, `inspect_schema`, `search_books`); a whole number of milliseconds from 1 to 2147483647. Zero (no timeout in Postgres), a negative number or any other value stops startup |
 | `PG_MCP_POOL_MIN` | `1` | Connections the pool keeps open; whole number from 0 to 50, at most `PG_MCP_POOL_MAX`. Any other value stops startup |
 | `PG_MCP_POOL_MAX` | `5` (stdio), `10` (http) | Most connections the pool opens, which is also the most agent queries running at once; whole number from 1 to 50. Any other value stops startup. Sizing: [docs/load/concurrency-2026-11-28.md](docs/load/concurrency-2026-11-28.md#recommended-settings) |
 | `PG_MCP_POOL_ACQUIRE_TIMEOUT_S` | `10` | Seconds a call waits for a free pooled connection. After that it fails with `Error: the server is busy, ...` and the audit line `outcome: "pool_timeout"`; any number above 0 |
 | `PG_MCP_AUDIT_LOG` | `./pg-mcp-audit.jsonl` | Audit file |
+| `PG_MCP_AUDIT_MAX_BYTES` | `10000000` | Rotate the audit file before a record would take it past this size; `0` never rotates, otherwise at least 1024. Any other value stops startup |
+| `PG_MCP_AUDIT_BACKUPS` | `10` | Rotated audit files kept (`.1` newest); the oldest is dropped. Whole number from 1 to 1000 |
+| `PG_MCP_AUDIT_LOCK_TIMEOUT_S` | `2` | Seconds a write waits for the audit lock (`<path>.lock`, shared by processes writing one file); then the result is withheld. Above 0 and at most 60 |
+| `PG_MCP_AUDIT_HMAC_KEY` | unset | Key (at least 32 characters) for the HMAC chain over audit records; check with `python -m pg_mcp.audit [PATH]` or `pg-mcp-audit-verify`. Unset: records are unsigned and startup logs one warning ([docs/audit-log.md](docs/audit-log.md#rotation-and-signing)) |
 | `PG_MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `PG_MCP_HTTP_HOST`, `PG_MCP_HTTP_PORT` | `127.0.0.1`, `8000` | HTTP bind |
-| `PG_MCP_TOKENS` | unset | Required in HTTP mode: `{"<id>": {"sha256": "...", "tools": [...]}}` |
+| `PG_MCP_TOKENS` | unset | Required in HTTP mode: `{"<id>": {"sha256": "...", "tools": [...]}}`. A token may call only its `tools` (403 otherwise), and `tools/list` shows it only those |
 | `PG_MCP_ALLOWED_HOSTS` | unset | Host header allowlist for non-loopback binds |
+| `PG_MCP_RATE_LIMIT_PER_MIN` | `120` | HTTP: requests a minute per token, bursts up to the same number; then `429` with `Retry-After`. Whole number from 1 to 100000; any other value stops startup |
+| `PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN` | `10` | HTTP: requests a minute per client address for requests without a valid token; same rules |
 
 ## Amazon RDS (unverified)
 
@@ -281,7 +290,7 @@ Each key function has a `#` header (`What it does`, `Catch it`, `Card`) and one 
 | [auth check](docs/cards/auth-check.md) | [src/pg_mcp/auth.py](src/pg_mcp/auth.py) | Hash the presented token, constant-time compare with every stored hash, 401 before 403 |
 | [audit writer](docs/cards/audit-writer.md) | [src/pg_mcp/audit.py](src/pg_mcp/audit.py) | Store the query's shape (literals as `?`) and a hash, never values; withhold the result if the record fails |
 
-Other modules: [src/pg_mcp/sql_guard.py](src/pg_mcp/sql_guard.py) (sqlglot checks and redaction), [src/pg_mcp/output.py](src/pg_mcp/output.py) (fence and byte cap), [src/pg_mcp/http_app.py](src/pg_mcp/http_app.py) (HTTP transport).
+Other modules: [src/pg_mcp/sql_guard.py](src/pg_mcp/sql_guard.py) (sqlglot checks and redaction), [src/pg_mcp/output.py](src/pg_mcp/output.py) (fence and byte cap), [src/pg_mcp/http_app.py](src/pg_mcp/http_app.py) (HTTP transport), [src/pg_mcp/ratelimit.py](src/pg_mcp/ratelimit.py) (HTTP rate limits).
 
 ## About the coder
 

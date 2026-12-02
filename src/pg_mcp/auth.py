@@ -15,12 +15,20 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from dataclasses import dataclass
 
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
+from pg_mcp.audit import build_rate_limited_record
+from pg_mcp.ratelimit import RateLimits
+
+log = logging.getLogger("pg_mcp")
+
 STATE_KEY = "pg_mcp_token_id"
+# the calling token's tools, so tools/list can show only those (http_app.py)
+TOOLS_STATE_KEY = "pg_mcp_token_tools"
 MAX_BODY_BYTES = 1_000_000
 
 
@@ -105,9 +113,17 @@ def _called_tools(body: bytes) -> list[str] | None:
     return names
 
 
-def _error(status: int, message: str) -> JSONResponse:
-    headers = {"WWW-Authenticate": 'Bearer realm="pg-mcp-server"'} if status == 401 else None
+def _error(status: int, message: str, headers: dict | None = None) -> JSONResponse:
+    if status == 401:
+        headers = {"WWW-Authenticate": 'Bearer realm="pg-mcp-server"'}
     return JSONResponse({"error": message}, status_code=status, headers=headers)
+
+
+def _client_address(scope) -> str:
+    """The TCP peer. Behind a proxy this is the proxy. X-Forwarded-For is not trusted (anyone can send it):
+    run_http starts uvicorn with proxy_headers=False, so the ASGI client is never taken from a header."""
+    client = scope.get("client")
+    return str(client[0]) if client else "unknown"
 
 
 # -- auth check --------------------------------------------------------------
@@ -115,13 +131,49 @@ def _error(status: int, message: str) -> JSONResponse:
 # Catch it:     "How do you check an API token without leaking it through timing or logs?"
 # Card:         docs/cards/auth-check.md
 class BearerAuthMiddleware:
-    """401 without a valid token, 403 for a tool the token may not call."""
+    """429 over the rate limit, 401 without a valid token, 403 for a tool the token may not call."""
 
-    def __init__(self, app, entries: list[TokenEntry]):
+    def __init__(self, app, entries: list[TokenEntry], limits: RateLimits | None = None):
         self.app = app
         self.entries = entries
+        self.limits = limits
+
+    def _write_counts(self, counts, per_token: bool) -> None:
+        """One rate_limited audit record per (key, 429s); keys are token IDs or client addresses."""
+        for key, rejected in counts:
+            caller, client = (key, None) if per_token else ("unauthenticated", key)
+            # nothing is withheld on a 429, so a failed write is logged and the 429 still goes out
+            try:
+                self.limits.audit(build_rate_limited_record(caller=caller, client=client, rejected=rejected))
+            except (OSError, ValueError) as exc:
+                log.error("audit write failed: %s", exc.__class__.__name__)
+
+    async def _over_limit(self, scope, receive, send, entry: TokenEntry | None) -> bool:
+        """Send 429 with Retry-After and return True when the token (or, without one, the client address) is over."""
+        if entry is not None:
+            decision = self.limits.per_token.check(entry.token_id)
+        else:
+            decision = self.limits.per_client.check(_client_address(scope))
+        self._write_counts(decision.flush, per_token=entry is not None)
+        if not decision.retry_after:
+            return False
+        await _error(429, "rate limit exceeded, retry later", {"Retry-After": str(decision.retry_after)})(
+            scope, receive, send
+        )
+        return True
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan" and self.limits is not None:
+            # at shutdown, write the 429 counts that were not written yet
+            async def receive_and_flush():
+                message = await receive()
+                if message["type"] == "lifespan.shutdown":
+                    self._write_counts(self.limits.per_token.drain(), per_token=True)
+                    self._write_counts(self.limits.per_client.drain(), per_token=False)
+                return message
+
+            await self.app(scope, receive_and_flush, send)
+            return
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -129,6 +181,9 @@ class BearerAuthMiddleware:
         # STEP: hash the presented token and compare with every stored hash
         presented = _bearer(Headers(scope=scope))
         entry = verify_token(presented, self.entries) if presented else None
+        # DECISION: over the token's rate, or the client address's rate without a valid token -> 429
+        if self.limits is not None and await self._over_limit(scope, receive, send, entry):
+            return
         # DECISION: no match -> 401, and the token is never logged or echoed
         if entry is None:
             await _error(401, "missing or invalid bearer token")(scope, receive, send)
@@ -157,8 +212,10 @@ class BearerAuthMiddleware:
                 await _error(403, f"token {entry.token_id!r} may not call {', '.join(denied)}")(scope, receive, send)
                 return
 
-        # RETURN: pass the request on with the token ID for the audit record
-        scope.setdefault("state", {})[STATE_KEY] = entry.token_id
+        # RETURN: pass the request on with the token ID for the audit record and its tools for tools/list
+        state = scope.setdefault("state", {})
+        state[STATE_KEY] = entry.token_id
+        state[TOOLS_STATE_KEY] = entry.tools
         replayed = False
 
         async def replay():

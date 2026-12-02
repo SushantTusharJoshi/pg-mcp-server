@@ -106,10 +106,12 @@ def test_duplicate_keys_are_400(client):
 
 
 def test_tools_list_needs_a_token_but_no_tool_right(client):
+    """Listing is not calling, so it is allowed, but it shows only this token's tools
+    (it used to show all three to every token)."""
     r = _post(client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token=SCHEMA_ONLY)
     assert r.status_code == 200
     names = {t["name"] for t in r.json()["result"]["tools"]}
-    assert names == {"inspect_schema", "query", "search_books"}
+    assert names == {"inspect_schema"}
 
 
 def test_tokens_never_logged(client, caplog, _audit_to_tmp):
@@ -201,3 +203,78 @@ def test_compare_is_constant_time_and_checks_every_entry(monkeypatch):
     calls.clear()
     assert auth.verify_token("nope", entries) is None
     assert len(calls) == len(entries)
+
+
+# -- tools/list per token ------------------------------------------------------------------
+
+QUERY_ONLY = "query-" + secrets.token_urlsafe(24)
+THREE_TOKENS = json.dumps(
+    {
+        "analyst": {"sha256": auth.hash_token(FULL), "tools": ["query", "inspect_schema", "search_books"]},
+        "catalog-bot": {"sha256": auth.hash_token(SCHEMA_ONLY), "tools": ["inspect_schema"]},
+        "sql-bot": {"sha256": auth.hash_token(QUERY_ONLY), "tools": ["query"]},
+    }
+)
+LIST = {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
+
+
+@pytest.fixture
+def three(monkeypatch):
+    fakes.install(monkeypatch, server, fakes.Conn(
+        rows=[{"title": "Kindred"}],
+        fetch_rows={"information_schema.tables": [{"table_name": "books", "row_count": 20}]},
+    ))
+    app = http_app.build_app(server.mcp, THREE_TOKENS)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as c:
+        yield c
+
+
+def _listed(client, token):
+    r = _post(client, LIST, token=token)
+    assert r.status_code == 200
+    return [t["name"] for t in r.json()["result"]["tools"]]
+
+
+def test_tools_list_differs_per_token(three):
+    assert sorted(_listed(three, FULL)) == ["inspect_schema", "query", "search_books"]
+    assert _listed(three, SCHEMA_ONLY) == ["inspect_schema"]
+    assert _listed(three, QUERY_ONLY) == ["query"]
+
+
+def test_listing_keeps_each_tool_definition(three):
+    """A filtered entry is the same definition the full list has (schema, description)."""
+    full = {t["name"]: t for t in _post(three, LIST, token=FULL).json()["result"]["tools"]}
+    (only,) = _post(three, LIST, token=QUERY_ONLY).json()["result"]["tools"]
+    assert only == full["query"]
+
+
+def test_unlisted_tools_are_still_refused(three):
+    """Filtering the list is not the check: calls outside the token's list stay 403."""
+    assert _post(three, _call("query", {"sql": "SELECT 1"}), token=SCHEMA_ONLY).status_code == 403
+    assert _post(three, _call("inspect_schema", {}), token=QUERY_ONLY).status_code == 403
+    assert _post(three, _call("search_books", {"search_term": "x"}), token=QUERY_ONLY).status_code == 403
+
+
+def test_listed_tools_still_run_after_another_token_listed(three):
+    """One token's filtered list must not hide a tool from the next token's call."""
+    assert _listed(three, SCHEMA_ONLY) == ["inspect_schema"]
+    r = _post(three, _call("query", {"sql": "SELECT title FROM books"}), token=QUERY_ONLY)
+    assert r.status_code == 200
+    assert r.json()["result"]["isError"] is False
+    assert "Kindred" in r.json()["result"]["content"][0]["text"]
+
+
+def test_tools_list_without_a_token_is_401(three):
+    assert _post(three, LIST).status_code == 401
+
+
+def test_stdio_lists_every_registered_tool():
+    """Outside an HTTP request (stdio) there is no token, so nothing is filtered."""
+    import asyncio
+
+    http_app.build_app(server.mcp, THREE_TOKENS)
+    from mcp import types
+
+    handler = server.mcp._mcp_server.request_handlers[types.ListToolsRequest]
+    result = asyncio.run(handler(types.ListToolsRequest(method="tools/list")))
+    assert {t.name for t in result.root.tools} == {"inspect_schema", "query", "search_books"}

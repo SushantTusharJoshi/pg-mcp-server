@@ -29,6 +29,7 @@ packages = ["src/pg_mcp"]
 
 [project.scripts]
 pg-mcp-server = "pg_mcp.server:main"
+pg-mcp-audit-verify = "pg_mcp.audit:verify_main"
 
 [tool.ruff]
 target-version = "py310"

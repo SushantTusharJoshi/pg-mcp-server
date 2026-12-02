@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import logging
 import math
 import os
@@ -13,7 +14,7 @@ import asyncpg
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
-from pg_mcp.audit import AuditLog, build_record
+from pg_mcp.audit import AuditLog, build_record, startup_check
 from pg_mcp.output import truncate_utf8, untrusted_block
 from pg_mcp.sql_guard import check_sql
 
@@ -65,8 +66,26 @@ def _flag(name: str, default: bool) -> bool:
 # On by default so the bookstore quick start keeps all three tools; set 0 for any other database
 BOOKSTORE_TOOLS = _flag("PG_MCP_BOOKSTORE_TOOLS", True)
 
-ROW_LIMIT = min(int(os.getenv("QUERY_ROW_LIMIT", "100")), 500)
-STATEMENT_TIMEOUT_MS = int(os.getenv("STATEMENT_TIMEOUT_MS", "5000"))
+ROW_LIMIT_MAX = 500
+
+
+def _row_limit() -> int:
+    """QUERY_ROW_LIMIT: a whole number of at least 1, capped at ROW_LIMIT_MAX; unset or empty means 100.
+
+    Zero or a negative number used to turn the cap off (the cursor loop never reached it),
+    so anything below 1 stops startup instead of being clamped: a typo should not silently
+    change what every query returns.
+    """
+    raw = (os.getenv("QUERY_ROW_LIMIT") or "").strip()
+    if not raw:
+        return 100
+    if not re.fullmatch(r"[0-9]+", raw) or int(raw) < 1:
+        raise ValueError(f"QUERY_ROW_LIMIT must be a whole number of at least 1 (values above {ROW_LIMIT_MAX} "
+                         f"are capped at {ROW_LIMIT_MAX})")
+    return min(int(raw), ROW_LIMIT_MAX)
+
+
+ROW_LIMIT = _row_limit()
 # Byte cap on every tool response, including the untrusted-data fence
 MAX_BYTES = max(int(os.getenv("QUERY_MAX_BYTES", "200000")), 1024)
 
@@ -91,6 +110,12 @@ def _int_setting(name: str, default: int, low: int, high: int) -> int:
     if not re.fullmatch(r"[0-9]+", raw) or not low <= int(raw) <= high:
         raise ValueError(f"{name} must be a whole number from {low} to {high}")
     return int(raw)
+
+
+# Postgres reads statement_timeout = 0 as "no timeout", so the floor is 1 ms; the top is its int range.
+# Like QUERY_ROW_LIMIT, a bad value stops startup instead of running every tool without a time bound.
+STATEMENT_TIMEOUT_MAX_MS = 2_147_483_647
+STATEMENT_TIMEOUT_MS = _int_setting("STATEMENT_TIMEOUT_MS", 5000, 1, STATEMENT_TIMEOUT_MAX_MS)
 
 
 def _pool_config() -> tuple[int, int, float]:
@@ -178,7 +203,7 @@ class _Call:
         )
         try:
             AUDIT.write(record)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log.error("audit write failed: %s", exc.__class__.__name__)
             return False
         return True
@@ -249,6 +274,15 @@ class _Pooled:
         return await self._acquire.__aexit__(*exc)
 
 
+@contextlib.asynccontextmanager
+async def _read_only(conn):
+    """Every tool's SQL runs here: a READ ONLY transaction with STATEMENT_TIMEOUT_MS, so Postgres
+    itself rejects writes and long runs, whether the SQL came from the agent or from the server."""
+    async with conn.transaction(readonly=True):
+        await conn.execute(f"SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}")
+        yield
+
+
 TABLES_SQL = """
     SELECT t.table_name,
            (xpath('/row/count/text()',
@@ -313,8 +347,9 @@ async def inspect_schema(table_name: str | None = None, ctx: Context | None = No
     """
     call = _Call("inspect_schema", TABLES_SQL if table_name is None else COLUMNS_SQL, int(table_name is not None), ctx)
     try:
-        # STEP: catalog queries the server wrote; the table name is only ever a bound $1
-        async with _Pooled() as conn:
+        # STEP: catalog queries the server wrote; the table name is only ever a bound $1,
+        # and they run read-only under the statement timeout like agent SQL
+        async with _Pooled() as conn, _read_only(conn):
             # DECISION: no table name -> list tables (information_schema hides ungranted ones)
             if table_name is None:
                 rows = await conn.fetch(TABLES_SQL)
@@ -389,9 +424,7 @@ async def query(
     try:
         async with _Pooled() as conn:
             # STEP: read-only transaction + timeout, so Postgres itself rejects writes and long runs
-            async with conn.transaction(readonly=True):
-                await conn.execute(f"SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}")
-
+            async with _read_only(conn):
                 # LOOP: read from a cursor and stop at the row cap or the byte cap; the agent's
                 # SQL is never wrapped in a string, so a trailing comment cannot remove the limit
                 columns: list[str] = []
@@ -492,10 +525,10 @@ async def search_books(
     """
     params.append(limit)
 
-    # STEP: values travel as bind parameters
+    # STEP: values travel as bind parameters, read-only under the statement timeout
     call = _Call("search_books", sql, len(params), ctx)
     try:
-        async with _Pooled() as conn:
+        async with _Pooled() as conn, _read_only(conn):
             rows = await conn.fetch(sql, *params)
     except asyncio.CancelledError:
         call.cancelled()
@@ -568,6 +601,8 @@ atexit.register(_shutdown_pool)
 
 
 def main():
+    # bad audit settings stop startup; an unset signing key is one warning here, not one per record
+    startup_check()
     transport = os.getenv("PG_MCP_TRANSPORT", "stdio")
     if transport == "stdio":
         mcp.run(transport="stdio")
