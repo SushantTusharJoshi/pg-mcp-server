@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import logging
 import math
 import os
@@ -249,6 +250,15 @@ class _Pooled:
         return await self._acquire.__aexit__(*exc)
 
 
+@contextlib.asynccontextmanager
+async def _read_only(conn):
+    """Every tool's SQL runs here: a READ ONLY transaction with STATEMENT_TIMEOUT_MS, so Postgres
+    itself rejects writes and long runs, whether the SQL came from the agent or from the server."""
+    async with conn.transaction(readonly=True):
+        await conn.execute(f"SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}")
+        yield
+
+
 TABLES_SQL = """
     SELECT t.table_name,
            (xpath('/row/count/text()',
@@ -313,8 +323,9 @@ async def inspect_schema(table_name: str | None = None, ctx: Context | None = No
     """
     call = _Call("inspect_schema", TABLES_SQL if table_name is None else COLUMNS_SQL, int(table_name is not None), ctx)
     try:
-        # STEP: catalog queries the server wrote; the table name is only ever a bound $1
-        async with _Pooled() as conn:
+        # STEP: catalog queries the server wrote; the table name is only ever a bound $1,
+        # and they run read-only under the statement timeout like agent SQL
+        async with _Pooled() as conn, _read_only(conn):
             # DECISION: no table name -> list tables (information_schema hides ungranted ones)
             if table_name is None:
                 rows = await conn.fetch(TABLES_SQL)
@@ -389,9 +400,7 @@ async def query(
     try:
         async with _Pooled() as conn:
             # STEP: read-only transaction + timeout, so Postgres itself rejects writes and long runs
-            async with conn.transaction(readonly=True):
-                await conn.execute(f"SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}")
-
+            async with _read_only(conn):
                 # LOOP: read from a cursor and stop at the row cap or the byte cap; the agent's
                 # SQL is never wrapped in a string, so a trailing comment cannot remove the limit
                 columns: list[str] = []
@@ -492,10 +501,10 @@ async def search_books(
     """
     params.append(limit)
 
-    # STEP: values travel as bind parameters
+    # STEP: values travel as bind parameters, read-only under the statement timeout
     call = _Call("search_books", sql, len(params), ctx)
     try:
-        async with _Pooled() as conn:
+        async with _Pooled() as conn, _read_only(conn):
             rows = await conn.fetch(sql, *params)
     except asyncio.CancelledError:
         call.cancelled()

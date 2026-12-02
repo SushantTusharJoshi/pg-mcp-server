@@ -128,10 +128,10 @@ Read-only is a property of the database role and the transaction, so it does not
 |---|---|---|---|
 | Keyword blocklist | [server.py `BLOCKED_KEYWORDS`](src/pg_mcp/server.py) | Obvious DDL/DML and `COPY`, before a connection is used | [test_query_cap.py `test_blocked_keyword_never_reaches_the_database`](tests/test_query_cap.py) |
 | sqlglot parse | [sql_guard.py `check_sql`](src/pg_mcp/sql_guard.py) | More than one statement, anything but SELECT / WITH ... SELECT, data-modifying CTEs, `SELECT INTO`, `FOR UPDATE`, side-effect and dynamic-SQL functions, unparseable SQL | [tests/test_sql_guard.py](tests/test_sql_guard.py) |
-| `BEGIN READ ONLY` | [server.py `query`](src/pg_mcp/server.py) | Every write, including ones hidden from the first two layers | [test_containment.py `test_database_alone_rejects`](tests/integration/test_containment.py) |
+| `BEGIN READ ONLY` | [server.py `_read_only`](src/pg_mcp/server.py), used by every tool | Every write, including ones hidden from the first two layers | [test_containment.py `test_database_alone_rejects`](tests/integration/test_containment.py), [test_read_only_tools.py](tests/integration/test_read_only_tools.py) |
 | Role `mcp_readonly` | [seed/init.sql](seed/init.sql) | Tables outside `authors`, `genres`, `books`; sequences; `CREATE`/`TEMP`; `pg_terminate_backend`, `pg_cancel_backend`, `pg_notify`, `pg_logical_emit_message`; inherited roles | [tests/integration/test_privileges.py](tests/integration/test_privileges.py) |
 | Role `clinic_readonly` (generic mode) | [seed/sample_clinic.sql](seed/sample_clinic.sql) | The same grants and revokes on a second schema; the ungranted `billing_notes` is unreadable and unlisted | [tests/integration/test_generic_clinic.py](tests/integration/test_generic_clinic.py) |
-| Statement timeout | [server.py `query`](src/pg_mcp/server.py) | Long-running queries (`pg_sleep`) | [test_containment.py `test_pg_sleep_is_cancelled_by_statement_timeout`](tests/integration/test_containment.py) |
+| Statement timeout | [server.py `_read_only`](src/pg_mcp/server.py), used by every tool | Long-running queries (`pg_sleep`) | [test_containment.py `test_pg_sleep_is_cancelled_by_statement_timeout`](tests/integration/test_containment.py), [test_read_only_tools.py](tests/integration/test_read_only_tools.py) |
 | Row cap and byte cap | [server.py `query`](src/pg_mcp/server.py), [output.py](src/pg_mcp/output.py) | Huge results, `LIMIT ALL`, trailing `--`, wide rows | [test_containment.py `test_limit_bypass_attempts_stay_capped`](tests/integration/test_containment.py), [tests/test_query_cap.py](tests/test_query_cap.py), [tests/test_output.py](tests/test_output.py) |
 | Untrusted-data fence | [output.py `untrusted_block`](src/pg_mcp/output.py) | Database text passing as instructions; a row faking the end of the block | [test_output.py `test_a_row_cannot_close_the_fence`](tests/test_output.py) |
 | Audit log | [audit.py](src/pg_mcp/audit.py) | Calls without a record; values leaking into the record | [tests/test_audit.py](tests/test_audit.py) |
@@ -254,7 +254,7 @@ Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp
 | `PG_SSLMODE` | unset | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`; passed to asyncpg (`PGSSLROOTCERT` for the CA) |
 | `QUERY_ROW_LIMIT` | `100` | Max rows per `query` (hard cap 500) |
 | `QUERY_MAX_BYTES` | `200000` | Max bytes per tool response, with a truncation notice (floor 1024) |
-| `STATEMENT_TIMEOUT_MS` | `5000` | Statement timeout for `query` |
+| `STATEMENT_TIMEOUT_MS` | `5000` | Statement timeout for every tool (`query`, `inspect_schema`, `search_books`) |
 | `PG_MCP_POOL_MIN` | `1` | Connections the pool keeps open; whole number from 0 to 50, at most `PG_MCP_POOL_MAX`. Any other value stops startup |
 | `PG_MCP_POOL_MAX` | `5` (stdio), `10` (http) | Most connections the pool opens, which is also the most agent queries running at once; whole number from 1 to 50. Any other value stops startup. Sizing: [docs/load/concurrency-2026-11-28.md](docs/load/concurrency-2026-11-28.md#recommended-settings) |
 | `PG_MCP_POOL_ACQUIRE_TIMEOUT_S` | `10` | Seconds a call waits for a free pooled connection. After that it fails with `Error: the server is busy, ...` and the audit line `outcome: "pool_timeout"`; any number above 0 |

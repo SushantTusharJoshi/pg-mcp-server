@@ -4,10 +4,17 @@ from __future__ import annotations
 
 
 class Txn:
+    def __init__(self, conn=None):
+        self.conn = conn
+
     async def __aenter__(self):
+        if self.conn is not None:
+            self.conn.events.append("BEGIN READ ONLY")
         return self
 
     async def __aexit__(self, *exc):
+        if self.conn is not None:
+            self.conn.events.append("END")
         return False
 
 
@@ -31,22 +38,27 @@ class Conn:
         self.fetch_rows = fetch_rows or {}
         self.error = error
         self.calls: list[tuple[str, tuple]] = []
+        # transaction boundaries, SET statements and statements, in order
+        self.events: list[str] = []
 
     def transaction(self, readonly=False):
         assert readonly is True
-        return Txn()
+        return Txn(self)
 
     async def execute(self, sql):
+        self.events.append(sql)
         return None
 
     def cursor(self, sql, *args, prefetch=None):
         self.calls.append((sql, args))
+        self.events.append("STATEMENT")
         if self.error:
             raise self.error
         return Cursor(self.rows)
 
     async def fetch(self, sql, *args):
         self.calls.append((sql, args))
+        self.events.append("STATEMENT")
         if self.error:
             raise self.error
         for key, rows in self.fetch_rows.items():
