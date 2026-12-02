@@ -126,19 +126,46 @@ def _last_sig_on_disk(path: str) -> str:
     return GENESIS
 
 
+def _into_slot_1(path: str, src: str, backups: int) -> None:
+    """Move src to path.1, moving path.1, path.2, ... up only as far as the first free number.
+
+    path.N (the oldest) is dropped only when every number is taken. A failure part way leaves a
+    free number behind, so a retry fills that gap instead of shifting, and dropping, again.
+    """
+    gap = next((i for i in range(1, backups + 1) if not os.path.exists(f"{path}.{i}")), backups)
+    # with no free number, os.replace onto path.N drops the oldest kept file
+    for i in range(gap - 1, 0, -1):
+        os.replace(f"{path}.{i}", f"{path}.{i + 1}")
+    os.replace(src, f"{path}.1")
+
+
 def _rotate(path: str, incoming: int, max_bytes: int, backups: int) -> None:
-    """Before a write that would take the file past max_bytes: path.N-1 -> path.N, ..., path -> path.1."""
+    """Before a write that would take the file past max_bytes: path -> path.1, older copies up one.
+
+    The live file is renamed first, to path.rotating, so a failed rename changes nothing. If moving
+    the copies fails after that, the live file is put back. Either way the write fails and its
+    result is withheld, and no copy is dropped by a rotation that did not complete (beyond the one
+    a completed rotation drops anyway).
+    """
+    pending = f"{path}.rotating"
+    if os.path.exists(pending):
+        # an earlier rotation stopped half way (crash, or the put-back failed): finish it first
+        _into_slot_1(path, pending, backups)
     try:
         size = os.stat(path).st_size
     except FileNotFoundError:
         return
     if size == 0 or size + incoming <= max_bytes:
         return
-    # os.replace onto path.N drops the oldest kept file
-    for i in range(backups - 1, 0, -1):
-        if os.path.exists(f"{path}.{i}"):
-            os.replace(f"{path}.{i}", f"{path}.{i + 1}")
-    os.replace(path, f"{path}.1")
+    os.replace(path, pending)
+    try:
+        _into_slot_1(path, pending, backups)
+    except OSError:
+        try:
+            os.replace(pending, path)
+        except OSError:
+            pass  # left as path.rotating; the next rotation finishes it, and verify reads it in order
+        raise
 
 
 # -- audit writer ------------------------------------------------------------
@@ -249,10 +276,12 @@ class AuditLog:
 
 
 def audit_files(path: str) -> list[str]:
-    """The audit file and its rotated copies, oldest first: path.N, ..., path.1, path."""
+    """The audit file and its rotated copies, oldest first: path.N, ..., path.1, (path.rotating), path."""
     rotated = [f for f in glob.glob(glob.escape(path) + ".*") if re.fullmatch(r"[0-9]+", f[len(path) + 1:])]
     rotated.sort(key=lambda f: int(f[len(path) + 1:]), reverse=True)
-    return rotated + ([path] if os.path.exists(path) else [])
+    # a rotation that stopped half way leaves the old live file as path.rotating, older than path
+    pending = [f"{path}.rotating"] if os.path.exists(f"{path}.rotating") else []
+    return rotated + pending + ([path] if os.path.exists(path) else [])
 
 
 def verify_files(files: list[str], key: bytes) -> tuple[int, list[str], list[str]]:

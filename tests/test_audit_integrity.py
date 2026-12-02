@@ -299,3 +299,110 @@ def test_verify_command_exit_codes(key, tmp_path):
 
     assert _cli(path).returncode == 2  # no key
     assert _cli(tmp_path / "missing.jsonl", key).returncode == 2
+
+
+# -- a failed rotation loses nothing -------------------------------------------------------
+
+
+def _seed_rotated(tmp_path, backups):
+    path = tmp_path / "audit.jsonl"
+    path.write_text("live\n" + "x" * 1100 + "\n")
+    for i in range(1, backups + 1):
+        (tmp_path / f"audit.jsonl.{i}").write_text(f"backup {i}\n")
+    return path
+
+
+def _contents(tmp_path):
+    return {p.name: p.read_text().splitlines()[0] for p in tmp_path.iterdir()}
+
+
+def test_failed_live_rename_then_retry_drops_only_the_oldest(env, monkeypatch, tmp_path):
+    """BACKUPS=3: a failed attempt followed by a good one must drop exactly one file, the oldest."""
+    env.setenv("PG_MCP_AUDIT_MAX_BYTES", "1024")
+    env.setenv("PG_MCP_AUDIT_BACKUPS", "3")
+    path = _seed_rotated(tmp_path, 3)
+    real_replace = audit.os.replace
+
+    def live_rename_fails(src, dst):
+        if str(src) == str(path):
+            raise PermissionError("cannot rename the live file")
+        return real_replace(src, dst)
+
+    log = AuditLog(str(path))
+    monkeypatch.setattr(audit.os, "replace", live_rename_fails)
+    with pytest.raises(OSError):
+        log.write(_record(1))
+    monkeypatch.setattr(audit.os, "replace", real_replace)
+    log.write(_record(2))
+    values = _contents(tmp_path)
+    assert sorted(values) == ["audit.jsonl", "audit.jsonl.1", "audit.jsonl.2", "audit.jsonl.3"]
+    assert [values[f"audit.jsonl.{i}"] for i in (1, 2, 3)] == ["live", "backup 1", "backup 2"]
+    assert json.loads(values["audit.jsonl"])["sql"] == "SELECT ?"
+
+
+def test_failed_live_rename_withholds_the_result_and_keeps_every_backup(env, monkeypatch, _audit_to_tmp):
+    env.setenv("PG_MCP_AUDIT_MAX_BYTES", "1024")
+    env.setenv("PG_MCP_AUDIT_BACKUPS", "3")
+    tmp_path = _audit_to_tmp.parent
+    _seed_rotated(tmp_path, 3)
+    real_replace = audit.os.replace
+
+    def live_rename_fails(src, dst):
+        if str(src) == str(_audit_to_tmp):
+            raise PermissionError("cannot rename the live file")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(audit.os, "replace", live_rename_fails)
+    fakes.install(monkeypatch, server, fakes.Conn(rows=[{"title": "Kindred"}]))
+    for _ in range(3):  # retries must not shift the backups again
+        assert asyncio.run(server.query("SELECT title FROM books")) == server.AUDIT_FAILED
+    kept = sorted(v for k, v in _contents(tmp_path).items() if k != "audit.jsonl")
+    assert kept == ["backup 1", "backup 2", "backup 3"]
+
+
+def test_failed_shift_then_retry_loses_nothing(env, monkeypatch, tmp_path):
+    env.setenv("PG_MCP_AUDIT_MAX_BYTES", "1024")
+    env.setenv("PG_MCP_AUDIT_BACKUPS", "3")
+    path = _seed_rotated(tmp_path, 3)
+    real_replace = audit.os.replace
+
+    def second_shift_fails(src, dst):
+        if str(src).endswith(".1"):
+            raise PermissionError("cannot move .1")
+        return real_replace(src, dst)
+
+    log = AuditLog(str(path))
+    monkeypatch.setattr(audit.os, "replace", second_shift_fails)
+    with pytest.raises(OSError):
+        log.write(_record(1))
+    monkeypatch.setattr(audit.os, "replace", real_replace)
+    log.write(_record(2))
+    values = _contents(tmp_path)
+    assert [values[f"audit.jsonl.{i}"] for i in (1, 2, 3)] == ["live", "backup 1", "backup 2"]
+
+
+def test_half_finished_rotation_is_completed_and_verified_in_order(key, env, monkeypatch, tmp_path):
+    """Live renamed, then both the copy moves and the put-back fail: nothing is lost and the chain holds."""
+    env.setenv("PG_MCP_AUDIT_MAX_BYTES", "1024")
+    env.setenv("PG_MCP_AUDIT_BACKUPS", "3")
+    path = tmp_path / "audit.jsonl"
+    log = AuditLog(str(path))
+    _write(log, 12)  # some rotated copies exist
+    real_replace = audit.os.replace
+
+    def only_live_rename_works(src, dst):
+        if str(src) == str(path):
+            return real_replace(src, dst)
+        raise PermissionError("stuck")
+
+    monkeypatch.setattr(audit.os, "replace", only_live_rename_works)
+    with pytest.raises(OSError):
+        _write(log, 20, start=12)
+    assert (tmp_path / "audit.jsonl.rotating").exists()
+    monkeypatch.setattr(audit.os, "replace", real_replace)
+    count_before, problems, _ = _verify(path, key)
+    assert problems == []  # verify reads path.rotating between .1 and the live file
+    _write(log, 20, start=100)
+    assert not (tmp_path / "audit.jsonl.rotating").exists()
+    _, problems, _ = _verify(path, key)
+    assert problems == []
