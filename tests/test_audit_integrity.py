@@ -445,3 +445,32 @@ def test_lock_file_is_private(key, tmp_path):
     path = tmp_path / "audit.jsonl"
     _write(AuditLog(str(path)), 1)
     assert os.stat(f"{path}.lock").st_mode & 0o077 == 0
+
+
+# -- verify parsing and key hygiene --------------------------------------------------------
+
+
+def test_duplicate_keys_are_rejected_by_verify(key, tmp_path):
+    """A parser that keeps the first key and one that keeps the last would read different records;
+    a line with a duplicate key verifies under one and lies under the other, so it is refused."""
+    path = tmp_path / "audit.jsonl"
+    _write(AuditLog(str(path)), 3)
+    lines = _lines(path)
+    lines[1] = lines[1].replace('{"ts":', '{"outcome":"refused","ts":', 1)  # last "outcome" still wins in json
+    path.write_text("\n".join(lines) + "\n")
+    _, problems, _ = _verify(path, key)
+    assert problems == [f"{path}:2: not a JSON record (or has duplicate keys)",
+                        f"{path}:3: chain broken (a record before this one was deleted, inserted or moved)"]
+
+
+@pytest.mark.parametrize("value", [" " * 40, "\t\n " * 20, "  short-key-with-padding           "])
+def test_whitespace_does_not_count_toward_the_key_length(env, value):
+    env.setenv(KEY_ENV, value)
+    with pytest.raises(ValueError, match="at least 32 characters"):
+        audit.audit_key()
+
+
+def test_surrounding_whitespace_is_stripped_from_the_key(env):
+    value = secrets.token_hex(32)
+    env.setenv(KEY_ENV, f"  {value}\n")
+    assert audit.audit_key() == value.encode()

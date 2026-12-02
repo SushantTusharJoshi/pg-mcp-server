@@ -47,7 +47,7 @@ Code: `AuditLog.write`, `verify_main` in [`src/pg_mcp/audit.py`](../src/pg_mcp/a
 
 Rotation. Before a record would take the file past `PG_MCP_AUDIT_MAX_BYTES` (default 10 MB, `0` = never), the file is renamed to `<path>.1`, the older copies move up one number, and the copy past `PG_MCP_AUDIT_BACKUPS` (default 10) is dropped. A record larger than the limit goes alone into a fresh file. The live file is renamed first (to `<path>.rotating`), so if any rename fails the record is not written, the result is withheld as for any failed write, and no copy is dropped: copies move up only as far as the first free number, so a retry fills the gap a failed attempt left instead of shifting again. A `<path>.rotating` left by a crash is moved into place by the next rotation, and the verify command reads it in order.
 
-Signing. With `PG_MCP_AUDIT_HMAC_KEY` set (at least 32 characters; for example `python -c "import secrets; print(secrets.token_hex(32))"`), each record gets `prev` and `sig`. The chain continues across rotation and restarts: a new process reads the last record of the file (or of `<path>.1`) and chains from it. Without the key, records are written unsigned exactly as before and startup logs one warning. A bad key or bad rotation setting stops startup.
+Signing. With `PG_MCP_AUDIT_HMAC_KEY` set (at least 32 characters after surrounding whitespace is stripped; for example `python -c "import secrets; print(secrets.token_hex(32))"`), each record gets `prev` and `sig`. The chain continues across rotation and restarts: a new process reads the last record of the file (or of `<path>.1`) and chains from it. Without the key, records are written unsigned exactly as before and startup logs one warning. A bad key or bad rotation setting stops startup.
 
 Check a file and its rotated copies, oldest first:
 
@@ -62,7 +62,7 @@ It prints one line per problem with `file:line`, or `OK` and the last record's `
 | A field of a record changed | `signature does not match` on that line |
 | A record deleted, inserted or moved | `chain broken` on the next record |
 | A rotated file deleted from the middle | `chain broken` on the first record after the gap |
-| An unsigned or unreadable line added | `unsigned record` or `not a JSON record` |
+| An unsigned or unreadable line added, or a line with a duplicate key | `unsigned record` or `not a JSON record (or has duplicate keys)` |
 
 What it cannot show: records cut from the end of the newest file (keep the last `sig` it prints somewhere else and compare), records cut from the start of the oldest file (that looks the same as rotation, so it is printed as a note, not a failure), or anything done by someone who holds the key. Use one key per chain; after changing it, old records verify only with the old key. Several processes may write one file: each write takes an exclusive `flock` on `<path>.lock` (created `0600`) and chains from the last record on disk, so their records form one chain. Without `flock` (not Linux or macOS), use one writer per file.
 

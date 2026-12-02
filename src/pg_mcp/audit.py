@@ -68,10 +68,15 @@ def rotation_settings() -> tuple[int, int]:
 
 
 def audit_key() -> bytes | None:
-    """The HMAC key from PG_MCP_AUDIT_HMAC_KEY, None when unset. A short key raises ValueError."""
+    """The HMAC key from PG_MCP_AUDIT_HMAC_KEY, None when unset. A short key raises ValueError.
+
+    Surrounding whitespace (a trailing newline from a key file) is stripped before the length check,
+    so a key of spaces is refused instead of counting as 32 characters.
+    """
     raw = os.getenv(KEY_ENV) or ""
     if not raw:
         return None
+    raw = raw.strip()
     if len(raw) < KEY_MIN_CHARS:
         raise ValueError(f"{KEY_ENV} must be at least {KEY_MIN_CHARS} characters (for example 32 random bytes as hex)")
     return raw.encode("utf-8")
@@ -82,6 +87,13 @@ def startup_check() -> None:
     rotation_settings()
     if audit_key() is None:
         log.warning("%s is not set: audit records are written unsigned, without tamper evidence", KEY_ENV)
+
+
+def _no_duplicate_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
 
 
 def _mac(key: bytes, record: dict) -> str:
@@ -310,11 +322,12 @@ def verify_files(files: list[str], key: bytes) -> tuple[int, list[str], list[str
             for n, raw in enumerate(f, 1):
                 where = f"{name}:{n}"
                 try:
-                    record = json.loads(raw)
+                    # duplicate keys: one parser would read the first value, json the last
+                    record = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
                 except ValueError:
                     record = None
                 if not isinstance(record, dict):
-                    problems.append(f"{where}: not a JSON record")
+                    problems.append(f"{where}: not a JSON record (or has duplicate keys)")
                     continue
                 sig = record.pop("sig", None)
                 if not isinstance(sig, str) or not isinstance(record.get("prev"), str):
