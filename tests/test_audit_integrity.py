@@ -7,6 +7,7 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -412,6 +413,7 @@ def test_half_finished_rotation_is_completed_and_verified_in_order(key, env, mon
 
 WRITER = """
 import sys
+import time
 from pg_mcp.audit import AuditLog, build_record
 log = AuditLog(sys.argv[1])
 for i in range(int(sys.argv[2])):
@@ -474,3 +476,62 @@ def test_surrounding_whitespace_is_stripped_from_the_key(env):
     value = secrets.token_hex(32)
     env.setenv(KEY_ENV, f"  {value}\n")
     assert audit.audit_key() == value.encode()
+
+
+# -- a held lock never hangs the server ----------------------------------------------------
+
+HOLDER = """
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("locked", flush=True)
+time.sleep(30)
+"""
+
+
+def test_held_audit_lock_withholds_the_result_instead_of_hanging(env, monkeypatch, _audit_to_tmp):
+    """Another process holds <path>.lock: the call gives up after the lock timeout (default 2 s)."""
+    holder = subprocess.Popen([sys.executable, "-c", HOLDER, f"{_audit_to_tmp}.lock"],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        fakes.install(monkeypatch, server, fakes.Conn(rows=[{"title": "Kindred"}]))
+        started = time.monotonic()
+        out = asyncio.run(asyncio.wait_for(server.query("SELECT title FROM books"), timeout=10))
+        elapsed = time.monotonic() - started
+        assert out == server.AUDIT_FAILED
+        assert 1.5 <= elapsed < 3.0
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_lock_timeout_setting(env, tmp_path):
+    env.setenv("PG_MCP_AUDIT_LOCK_TIMEOUT_S", "0.2")
+    holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(tmp_path / "audit.jsonl.lock")],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        started = time.monotonic()
+        with pytest.raises(OSError):
+            AuditLog(str(tmp_path / "audit.jsonl")).write(_record(1))
+        assert time.monotonic() - started < 1.0
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "61", "soon", "nan", "inf"])
+def test_bad_lock_timeout_stops_startup(env, value):
+    env.setenv("PG_MCP_AUDIT_LOCK_TIMEOUT_S", value)
+    with pytest.raises(ValueError, match="PG_MCP_AUDIT_LOCK_TIMEOUT_S"):
+        audit.startup_check()
+
+
+def test_lock_file_symlink_is_refused(env, tmp_path):
+    """A planted symlink at <path>.lock must not make the server open (or create) another file."""
+    target = tmp_path / "elsewhere"
+    os.symlink(target, tmp_path / "audit.jsonl.lock")
+    with pytest.raises(OSError):
+        AuditLog(str(tmp_path / "audit.jsonl")).write(_record(1))
+    assert not target.exists()

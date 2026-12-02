@@ -18,10 +18,12 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 
 from pg_mcp.sql_guard import redact_sql
@@ -39,6 +41,9 @@ MAX_BYTES_DEFAULT = 10_000_000
 MAX_BYTES_FLOOR = 1024
 BACKUPS_DEFAULT = 10
 BACKUPS_LIMIT = 1000
+LOCK_TIMEOUT_DEFAULT_S = 2.0
+LOCK_TIMEOUT_MAX_S = 60.0
+LOCK_RETRY_S = 0.02
 KEY_ENV = "PG_MCP_AUDIT_HMAC_KEY"
 KEY_MIN_CHARS = 32
 # `prev` of the first record of a chain
@@ -67,6 +72,21 @@ def rotation_settings() -> tuple[int, int]:
     return max_bytes, backups
 
 
+def lock_timeout() -> float:
+    """Seconds a write waits for <path>.lock before failing (the result is then withheld)."""
+    raw = (os.getenv("PG_MCP_AUDIT_LOCK_TIMEOUT_S") or "").strip()
+    if not raw:
+        return LOCK_TIMEOUT_DEFAULT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and 0 < value <= LOCK_TIMEOUT_MAX_S):
+        raise ValueError(f"PG_MCP_AUDIT_LOCK_TIMEOUT_S must be a number of seconds above 0 and at most "
+                         f"{LOCK_TIMEOUT_MAX_S:g}")
+    return value
+
+
 def audit_key() -> bytes | None:
     """The HMAC key from PG_MCP_AUDIT_HMAC_KEY, None when unset. A short key raises ValueError.
 
@@ -85,6 +105,7 @@ def audit_key() -> bytes | None:
 def startup_check() -> None:
     """Called once by main(): bad audit settings stop startup; a missing key is a single warning."""
     rotation_settings()
+    lock_timeout()
     if audit_key() is None:
         log.warning("%s is not set: audit records are written unsigned, without tamper evidence", KEY_ENV)
 
@@ -145,18 +166,29 @@ def _last_sig_on_disk(path: str) -> str:
 
 
 @contextlib.contextmanager
-def _locked(path: str):
+def _locked(path: str, timeout: float):
     """An exclusive flock on path.lock (created 0600) while one record is rotated and written.
 
     A separate lock file, because rotation renames the audit file itself. Writers in other
     processes wait here, so each one reads the chain head and appends without interleaving.
+    The wait is bounded: after `timeout` seconds it raises OSError, so the caller withholds the
+    result instead of the event loop (and every HTTP request) hanging on a stuck holder.
+    O_NOFOLLOW refuses a symlink planted at path.lock.
     """
     if fcntl is None:
         yield
         return
-    fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"audit lock busy for {timeout:g} s") from None
+                time.sleep(LOCK_RETRY_S)
         yield
     finally:
         os.close(fd)  # closing releases the lock
@@ -284,8 +316,9 @@ class AuditLog:
         """Raises OSError or ValueError (bad settings) when the record is not written; the caller withholds."""
         key = audit_key()
         max_bytes, backups = rotation_settings()
+        timeout = lock_timeout()
         path = self.path
-        with self._lock, _locked(path):
+        with self._lock, _locked(path, timeout):
             # STEP: sign, chaining from the last record on disk, read under the lock, so another
             # writer's records and a failed write of ours never break the chain
             if key is not None:

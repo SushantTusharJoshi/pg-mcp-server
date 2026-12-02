@@ -264,6 +264,7 @@ Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp
 | `PG_MCP_AUDIT_LOG` | `./pg-mcp-audit.jsonl` | Audit file |
 | `PG_MCP_AUDIT_MAX_BYTES` | `10000000` | Rotate the audit file before a record would take it past this size; `0` never rotates, otherwise at least 1024. Any other value stops startup |
 | `PG_MCP_AUDIT_BACKUPS` | `10` | Rotated audit files kept (`.1` newest); the oldest is dropped. Whole number from 1 to 1000 |
+| `PG_MCP_AUDIT_LOCK_TIMEOUT_S` | `2` | Seconds a write waits for the audit lock (`<path>.lock`, shared by processes writing one file); then the result is withheld. Above 0 and at most 60 |
 | `PG_MCP_AUDIT_HMAC_KEY` | unset | Key (at least 32 characters) for the HMAC chain over audit records; check with `python -m pg_mcp.audit [PATH]` or `pg-mcp-audit-verify`. Unset: records are unsigned and startup logs one warning ([docs/audit-log.md](docs/audit-log.md#rotation-and-signing)) |
 | `PG_MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `PG_MCP_HTTP_HOST`, `PG_MCP_HTTP_PORT` | `127.0.0.1`, `8000` | HTTP bind |
