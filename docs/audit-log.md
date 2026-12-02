@@ -64,7 +64,7 @@ It prints one line per problem with `file:line`, or `OK` and the last record's `
 | A rotated file deleted from the middle | `chain broken` on the first record after the gap |
 | An unsigned or unreadable line added | `unsigned record` or `not a JSON record` |
 
-What it cannot show: records cut from the end of the newest file (keep the last `sig` it prints somewhere else and compare), records cut from the start of the oldest file (that looks the same as rotation, so it is printed as a note, not a failure), or anything done by someone who holds the key. Use one key per chain; after changing it, old records verify only with the old key. One server process writes each file.
+What it cannot show: records cut from the end of the newest file (keep the last `sig` it prints somewhere else and compare), records cut from the start of the oldest file (that looks the same as rotation, so it is printed as a note, not a failure), or anything done by someone who holds the key. Use one key per chain; after changing it, old records verify only with the old key. Several processes may write one file: each write takes an exclusive `flock` on `<path>.lock` (created `0600`) and chains from the last record on disk, so their records form one chain. Without `flock` (not Linux or macOS), use one writer per file.
 
 ## Redaction
 

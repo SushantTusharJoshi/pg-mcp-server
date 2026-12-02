@@ -58,7 +58,7 @@ def test_rotates_by_size_and_keeps_the_configured_count(env, tmp_path):
     path = tmp_path / "audit.jsonl"
     log = AuditLog(str(path))
     _write(log, 60)
-    files = sorted(os.listdir(tmp_path))
+    files = sorted(f for f in os.listdir(tmp_path) if not f.endswith(".lock"))  # the writers' lock file
     assert files == ["audit.jsonl", "audit.jsonl.1", "audit.jsonl.2"]
     for name in files:
         st = os.stat(tmp_path / name)
@@ -74,7 +74,7 @@ def test_no_rotation_with_max_bytes_zero(env, tmp_path):
     env.setenv("PG_MCP_AUDIT_MAX_BYTES", "0")
     path = tmp_path / "audit.jsonl"
     _write(AuditLog(str(path)), 200)
-    assert os.listdir(tmp_path) == ["audit.jsonl"]
+    assert sorted(os.listdir(tmp_path)) == ["audit.jsonl", "audit.jsonl.lock"]
     assert len(_lines(path)) == 200
 
 
@@ -313,7 +313,7 @@ def _seed_rotated(tmp_path, backups):
 
 
 def _contents(tmp_path):
-    return {p.name: p.read_text().splitlines()[0] for p in tmp_path.iterdir()}
+    return {p.name: p.read_text().splitlines()[0] for p in tmp_path.iterdir() if p.suffix != ".lock"}
 
 
 def test_failed_live_rename_then_retry_drops_only_the_oldest(env, monkeypatch, tmp_path):
@@ -406,3 +406,42 @@ def test_half_finished_rotation_is_completed_and_verified_in_order(key, env, mon
     assert not (tmp_path / "audit.jsonl.rotating").exists()
     _, problems, _ = _verify(path, key)
     assert problems == []
+
+
+# -- two writers on one file ---------------------------------------------------------------
+
+WRITER = """
+import sys
+from pg_mcp.audit import AuditLog, build_record
+log = AuditLog(sys.argv[1])
+for i in range(int(sys.argv[2])):
+    log.write(build_record(tool="query", sql="SELECT 1", param_count=0, rows=1, output_bytes=1,
+                           duration_ms=0.1, outcome="ok", caller=sys.argv[3]))
+"""
+
+
+def test_two_writers_in_turn_keep_one_chain(key, tmp_path):
+    """Two servers on one file (e.g. HTTP and stdio sharing the default path) are not tampering."""
+    path = tmp_path / "audit.jsonl"
+    a, b = AuditLog(str(path)), AuditLog(str(path))
+    for i in range(5):
+        a.write(_record(i))
+        b.write(_record(i))
+    assert _verify(path, key) == (10, [], [])
+
+
+def test_two_processes_writing_at_once_keep_one_chain(key, env, tmp_path):
+    env.setenv("PG_MCP_AUDIT_MAX_BYTES", "4096")
+    env.setenv("PG_MCP_AUDIT_BACKUPS", "1000")
+    path = tmp_path / "audit.jsonl"
+    procs = [subprocess.Popen([sys.executable, "-c", WRITER, str(path), "300", f"writer-{n}"])
+             for n in range(2)]
+    assert [p.wait(60) for p in procs] == [0, 0]
+    count, problems, notes = _verify(path, key)
+    assert (count, problems, notes) == (600, [], [])
+
+
+def test_lock_file_is_private(key, tmp_path):
+    path = tmp_path / "audit.jsonl"
+    _write(AuditLog(str(path)), 1)
+    assert os.stat(f"{path}.lock").st_mode & 0o077 == 0

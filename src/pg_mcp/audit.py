@@ -12,6 +12,7 @@ record's `sig`) and `sig` (HMAC-SHA256 over the record), a chain that
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import hashlib
 import hmac
@@ -24,6 +25,11 @@ import threading
 from datetime import datetime, timezone
 
 from pg_mcp.sql_guard import redact_sql
+
+try:
+    import fcntl
+except ImportError:  # not Unix: no cross-process lock, one writer per file
+    fcntl = None
 
 log = logging.getLogger("pg_mcp")
 
@@ -113,7 +119,7 @@ def _last_line(path: str) -> bytes | None:
 
 def _last_sig_on_disk(path: str) -> str:
     """Where a new process continues the chain: the last record of the file, or of the newest rotated one."""
-    for candidate in (path, f"{path}.1"):
+    for candidate in (path, f"{path}.rotating", f"{path}.1"):
         line = _last_line(candidate)
         if line is None:
             continue
@@ -124,6 +130,24 @@ def _last_sig_on_disk(path: str) -> str:
         # an unsigned or unreadable last record starts a new chain; verify reports the break
         return sig if isinstance(sig, str) and re.fullmatch(r"[0-9a-f]{64}", sig) else GENESIS
     return GENESIS
+
+
+@contextlib.contextmanager
+def _locked(path: str):
+    """An exclusive flock on path.lock (created 0600) while one record is rotated and written.
+
+    A separate lock file, because rotation renames the audit file itself. Writers in other
+    processes wait here, so each one reads the chain head and appends without interleaving.
+    """
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing releases the lock
 
 
 def _into_slot_1(path: str, src: str, backups: int) -> None:
@@ -232,15 +256,13 @@ def build_rate_limited_record(*, caller: str, client: str | None, rejected: int)
 class AuditLog:
     """Append-only JSONL file, created with mode 0600, rotated by size, HMAC-chained when a key is set.
 
-    One writer per file: the lock and the chain head are per process.
+    Several writers (threads or processes) may share a file: each write holds an exclusive flock and
+    reads the chain head from disk under it, so all records form one chain.
     """
 
     def __init__(self, path: str | None = None):
         self._path = path
         self._lock = threading.Lock()
-        # the file whose chain head is cached, and that head (`sig` of the last record written)
-        self._chain_path: str | None = None
-        self._last_sig = GENESIS
 
     @property
     def path(self) -> str:
@@ -250,15 +272,12 @@ class AuditLog:
         """Raises OSError or ValueError (bad settings) when the record is not written; the caller withholds."""
         key = audit_key()
         max_bytes, backups = rotation_settings()
-        with self._lock:
-            path = self.path
-            # STEP: sign, chaining from the last record written (read from disk once per file and process)
+        path = self.path
+        with self._lock, _locked(path):
+            # STEP: sign, chaining from the last record on disk, read under the lock, so another
+            # writer's records and a failed write of ours never break the chain
             if key is not None:
-                if self._chain_path != path:
-                    self._last_sig, self._chain_path = _last_sig_on_disk(path), path
-                record = sign_record(record, key, self._last_sig)
-            else:
-                self._chain_path = None
+                record = sign_record(record, key, _last_sig_on_disk(path))
             data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             # STEP: rotate first if this line would take the file past the size limit
             if max_bytes:
@@ -267,9 +286,6 @@ class AuditLog:
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             with os.fdopen(fd, "ab") as f:
                 f.write(data)
-            # the chain moves on only once the record is on disk
-            if key is not None:
-                self._last_sig = record["sig"]
 
 
 # -- verify ------------------------------------------------------------------
