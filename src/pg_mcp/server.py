@@ -86,7 +86,6 @@ def _row_limit() -> int:
 
 
 ROW_LIMIT = _row_limit()
-STATEMENT_TIMEOUT_MS = int(os.getenv("STATEMENT_TIMEOUT_MS", "5000"))
 # Byte cap on every tool response, including the untrusted-data fence
 MAX_BYTES = max(int(os.getenv("QUERY_MAX_BYTES", "200000")), 1024)
 
@@ -111,6 +110,12 @@ def _int_setting(name: str, default: int, low: int, high: int) -> int:
     if not re.fullmatch(r"[0-9]+", raw) or not low <= int(raw) <= high:
         raise ValueError(f"{name} must be a whole number from {low} to {high}")
     return int(raw)
+
+
+# Postgres reads statement_timeout = 0 as "no timeout", so the floor is 1 ms; the top is its int range.
+# Like QUERY_ROW_LIMIT, a bad value stops startup instead of running every tool without a time bound.
+STATEMENT_TIMEOUT_MAX_MS = 2_147_483_647
+STATEMENT_TIMEOUT_MS = _int_setting("STATEMENT_TIMEOUT_MS", 5000, 1, STATEMENT_TIMEOUT_MAX_MS)
 
 
 def _pool_config() -> tuple[int, int, float]:

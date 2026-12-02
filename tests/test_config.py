@@ -178,3 +178,39 @@ def test_server_refuses_to_start_with_a_row_limit_below_one(value):
 
 def test_module_row_limit_matches_the_test_env():
     assert server.ROW_LIMIT == server._row_limit()
+
+
+# -- STATEMENT_TIMEOUT_MS: at least 1 ms ------------------------------------------------------
+# 0 meant "no timeout" in Postgres, a negative value broke every call, a non-number crashed at import.
+
+
+@pytest.fixture
+def timeout_env(monkeypatch):
+    monkeypatch.delenv("STATEMENT_TIMEOUT_MS", raising=False)
+    return monkeypatch
+
+
+def _timeout():
+    return server._int_setting("STATEMENT_TIMEOUT_MS", 5000, 1, server.STATEMENT_TIMEOUT_MAX_MS)
+
+
+@pytest.mark.parametrize(("value", "expected"), [("", 5000), ("1", 1), (" 250 ", 250), ("2147483647", 2147483647)])
+def test_statement_timeout_accepted(timeout_env, value, expected):
+    timeout_env.setenv("STATEMENT_TIMEOUT_MS", value)
+    assert _timeout() == expected
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "-5000", "1.5", "5s", "2147483648", "+5"])
+def test_server_refuses_to_start_with_a_bad_statement_timeout(value):
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, STATEMENT_TIMEOUT_MS=value)
+    proc = subprocess.run([sys.executable, "-c", "import pg_mcp.server"], env=env, capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "STATEMENT_TIMEOUT_MS must be a whole number from 1 to 2147483647" in proc.stderr
+
+
+def test_module_statement_timeout_matches_the_test_env():
+    assert server.STATEMENT_TIMEOUT_MS == _timeout()
