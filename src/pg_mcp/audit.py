@@ -3,23 +3,142 @@
 What is stored: the SQL with every literal replaced by ?, a sha256 of the
 original SQL, counts, timing, outcome and caller. What is never stored:
 parameter values, tool arguments, result rows, error messages, tokens.
+
+The file is rotated by size (PG_MCP_AUDIT_MAX_BYTES, PG_MCP_AUDIT_BACKUPS).
+With PG_MCP_AUDIT_HMAC_KEY set, every record carries `prev` (the previous
+record's `sig`) and `sig` (HMAC-SHA256 over the record), a chain that
+`python -m pg_mcp.audit` (also `pg-mcp-audit-verify`) checks.
 """
 
 from __future__ import annotations
 
+import glob
 import hashlib
+import hmac
 import json
+import logging
 import os
+import re
+import sys
 import threading
 from datetime import datetime, timezone
 
 from pg_mcp.sql_guard import redact_sql
 
+log = logging.getLogger("pg_mcp")
+
 DEFAULT_PATH = "pg-mcp-audit.jsonl"
+
+MAX_BYTES_DEFAULT = 10_000_000
+MAX_BYTES_FLOOR = 1024
+BACKUPS_DEFAULT = 10
+BACKUPS_LIMIT = 1000
+KEY_ENV = "PG_MCP_AUDIT_HMAC_KEY"
+KEY_MIN_CHARS = 32
+# `prev` of the first record of a chain
+GENESIS = "0" * 64
 
 
 def audit_path() -> str:
     return os.getenv("PG_MCP_AUDIT_LOG") or os.path.join(os.getcwd(), DEFAULT_PATH)
+
+
+def rotation_settings() -> tuple[int, int]:
+    """(max bytes per file, 0 = never rotate; rotated files kept). Bad values raise ValueError."""
+    raw = (os.getenv("PG_MCP_AUDIT_MAX_BYTES") or "").strip()
+    max_bytes = MAX_BYTES_DEFAULT
+    if raw:
+        if not re.fullmatch(r"[0-9]+", raw) or 0 < int(raw) < MAX_BYTES_FLOOR:
+            raise ValueError(f"PG_MCP_AUDIT_MAX_BYTES must be 0 (no rotation) or a whole number of at least "
+                             f"{MAX_BYTES_FLOOR}")
+        max_bytes = int(raw)
+    raw = (os.getenv("PG_MCP_AUDIT_BACKUPS") or "").strip()
+    backups = BACKUPS_DEFAULT
+    if raw:
+        if not re.fullmatch(r"[0-9]+", raw) or not 1 <= int(raw) <= BACKUPS_LIMIT:
+            raise ValueError(f"PG_MCP_AUDIT_BACKUPS must be a whole number from 1 to {BACKUPS_LIMIT}")
+        backups = int(raw)
+    return max_bytes, backups
+
+
+def audit_key() -> bytes | None:
+    """The HMAC key from PG_MCP_AUDIT_HMAC_KEY, None when unset. A short key raises ValueError."""
+    raw = os.getenv(KEY_ENV) or ""
+    if not raw:
+        return None
+    if len(raw) < KEY_MIN_CHARS:
+        raise ValueError(f"{KEY_ENV} must be at least {KEY_MIN_CHARS} characters (for example 32 random bytes as hex)")
+    return raw.encode("utf-8")
+
+
+def startup_check() -> None:
+    """Called once by main(): bad audit settings stop startup; a missing key is a single warning."""
+    rotation_settings()
+    if audit_key() is None:
+        log.warning("%s is not set: audit records are written unsigned, without tamper evidence", KEY_ENV)
+
+
+def _mac(key: bytes, record: dict) -> str:
+    """HMAC-SHA256 over the record without `sig`, as sorted compact JSON."""
+    payload = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
+def sign_record(record: dict, key: bytes, prev: str) -> dict:
+    """A copy of the record with `prev` and `sig`; changing, removing or reordering records breaks the chain."""
+    signed = dict(record, prev=prev)
+    signed["sig"] = _mac(key, signed)
+    return signed
+
+
+def _last_line(path: str) -> bytes | None:
+    """The last non-empty line of a file, read from the end; None if the file is missing or empty."""
+    try:
+        f = open(path, "rb")
+    except FileNotFoundError:
+        return None
+    with f:
+        f.seek(0, os.SEEK_END)
+        pos, buf = f.tell(), b""
+        while pos > 0:
+            step = min(65536, pos)
+            pos -= step
+            f.seek(pos)
+            buf = f.read(step) + buf
+            stripped = buf.rstrip(b"\n")
+            if b"\n" in stripped:
+                return stripped.rsplit(b"\n", 1)[1]
+        return buf.rstrip(b"\n") or None
+
+
+def _last_sig_on_disk(path: str) -> str:
+    """Where a new process continues the chain: the last record of the file, or of the newest rotated one."""
+    for candidate in (path, f"{path}.1"):
+        line = _last_line(candidate)
+        if line is None:
+            continue
+        try:
+            sig = json.loads(line).get("sig")
+        except (ValueError, AttributeError):
+            sig = None
+        # an unsigned or unreadable last record starts a new chain; verify reports the break
+        return sig if isinstance(sig, str) and re.fullmatch(r"[0-9a-f]{64}", sig) else GENESIS
+    return GENESIS
+
+
+def _rotate(path: str, incoming: int, max_bytes: int, backups: int) -> None:
+    """Before a write that would take the file past max_bytes: path.N-1 -> path.N, ..., path -> path.1."""
+    try:
+        size = os.stat(path).st_size
+    except FileNotFoundError:
+        return
+    if size == 0 or size + incoming <= max_bytes:
+        return
+    # os.replace onto path.N drops the oldest kept file
+    for i in range(backups - 1, 0, -1):
+        if os.path.exists(f"{path}.{i}"):
+            os.replace(f"{path}.{i}", f"{path}.{i + 1}")
+    os.replace(path, f"{path}.1")
 
 
 # -- audit writer ------------------------------------------------------------
@@ -84,20 +203,122 @@ def build_rate_limited_record(*, caller: str, client: str | None, rejected: int)
 
 
 class AuditLog:
-    """Append-only JSONL file, created with mode 0600."""
+    """Append-only JSONL file, created with mode 0600, rotated by size, HMAC-chained when a key is set.
+
+    One writer per file: the lock and the chain head are per process.
+    """
 
     def __init__(self, path: str | None = None):
         self._path = path
         self._lock = threading.Lock()
+        # the file whose chain head is cached, and that head (`sig` of the last record written)
+        self._chain_path: str | None = None
+        self._last_sig = GENESIS
 
     @property
     def path(self) -> str:
         return self._path or audit_path()
 
     def write(self, record: dict) -> None:
-        # STEP: one line, appended, file created 0600
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        """Raises OSError or ValueError (bad settings) when the record is not written; the caller withholds."""
+        key = audit_key()
+        max_bytes, backups = rotation_settings()
         with self._lock:
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(line)
+            path = self.path
+            # STEP: sign, chaining from the last record written (read from disk once per file and process)
+            if key is not None:
+                if self._chain_path != path:
+                    self._last_sig, self._chain_path = _last_sig_on_disk(path), path
+                record = sign_record(record, key, self._last_sig)
+            else:
+                self._chain_path = None
+            data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            # STEP: rotate first if this line would take the file past the size limit
+            if max_bytes:
+                _rotate(path, len(data), max_bytes, backups)
+            # STEP: one line, appended, file created 0600
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "ab") as f:
+                f.write(data)
+            # the chain moves on only once the record is on disk
+            if key is not None:
+                self._last_sig = record["sig"]
+
+
+# -- verify ------------------------------------------------------------------
+
+
+def audit_files(path: str) -> list[str]:
+    """The audit file and its rotated copies, oldest first: path.N, ..., path.1, path."""
+    rotated = [f for f in glob.glob(glob.escape(path) + ".*") if re.fullmatch(r"[0-9]+", f[len(path) + 1:])]
+    rotated.sort(key=lambda f: int(f[len(path) + 1:]), reverse=True)
+    return rotated + ([path] if os.path.exists(path) else [])
+
+
+def verify_files(files: list[str], key: bytes) -> tuple[int, list[str], list[str]]:
+    """(signed records checked, problems, notes). Problems: an edited record (signature), a deleted,
+    inserted or reordered one (chain), an unsigned or unreadable line."""
+    count, problems, notes = 0, [], []
+    prev: str | None = None
+    for name in files:
+        with open(name, "rb") as f:
+            for n, raw in enumerate(f, 1):
+                where = f"{name}:{n}"
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    record = None
+                if not isinstance(record, dict):
+                    problems.append(f"{where}: not a JSON record")
+                    continue
+                sig = record.pop("sig", None)
+                if not isinstance(sig, str) or not isinstance(record.get("prev"), str):
+                    problems.append(f"{where}: unsigned record")
+                    continue
+                if not hmac.compare_digest(_mac(key, record), sig):
+                    problems.append(f"{where}: signature does not match (record edited, or signed with another key)")
+                if prev is None:
+                    if record["prev"] != GENESIS:
+                        notes.append(f"{where}: the chain starts after records not in these files "
+                                     "(rotated away, or deleted from the start)")
+                elif record["prev"] != prev:
+                    problems.append(f"{where}: chain broken (a record before this one was deleted, inserted or moved)")
+                prev = sig
+                count += 1
+    return count, problems, notes
+
+
+def verify_main(argv: list[str] | None = None) -> int:
+    """pg-mcp-audit-verify [PATH]: check the HMAC chain of PATH (default PG_MCP_AUDIT_LOG) and its rotated copies.
+
+    Exit 0 when every record is signed and the chain is intact, 1 when not, 2 on a usage error.
+    """
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        print("usage: pg-mcp-audit-verify [PATH]   (key from PG_MCP_AUDIT_HMAC_KEY)", file=sys.stderr)
+        return 2
+    try:
+        key = audit_key()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if key is None:
+        print(f"error: set {KEY_ENV} to the key the server signs with", file=sys.stderr)
+        return 2
+    path = args[0] if args else audit_path()
+    files = audit_files(path)
+    if not files:
+        print(f"error: no audit file at {path}", file=sys.stderr)
+        return 2
+    count, problems, notes = verify_files(files, key)
+    for line in notes + problems:
+        print(line)
+    if problems:
+        print(f"FAILED: {len(problems)} problem(s) in {len(files)} file(s), {count} signed record(s) read")
+        return 1
+    print(f"OK: {count} signed record(s) in {len(files)} file(s), chain intact")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(verify_main())

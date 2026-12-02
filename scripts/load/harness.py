@@ -259,6 +259,8 @@ class InProcess:
 
     async def start(self, audit_path: str, fresh: bool):
         os.environ["PG_MCP_AUDIT_LOG"] = audit_path
+        # the harness reads one audit file back, so it must not rotate mid-run
+        os.environ["PG_MCP_AUDIT_MAX_BYTES"] = "0"
         if fresh:
             await self.close_all()
         self.acquire_waits.clear()
@@ -344,6 +346,7 @@ class Http:
             PG_MCP_HTTP_PORT=str(self.port),
             PG_MCP_TOKENS=self.tokens_json,
             PG_MCP_AUDIT_LOG=audit_path,
+            PG_MCP_AUDIT_MAX_BYTES="0",
             PG_MCP_LOG_LEVEL="warning",
             # measure the pool, not the per-token rate limit (src/pg_mcp/ratelimit.py)
             PG_MCP_RATE_LIMIT_PER_MIN="100000",
@@ -468,7 +471,8 @@ def validate_audit(lines: list[str], limits: dict, tools: set[str], secrets_: li
         for name, types in AUDIT_FIELDS.items():
             if name not in rec or not isinstance(rec[name], types) or (bool in types) != isinstance(rec[name], bool):
                 v.append(f"audit_field:{name}")
-        extra = set(rec) - set(AUDIT_FIELDS) - {"sqlstate"}
+        # prev and sig are present when PG_MCP_AUDIT_HMAC_KEY is set
+        extra = set(rec) - set(AUDIT_FIELDS) - {"sqlstate", "prev", "sig"}
         if extra:
             v.append(f"audit_extra_fields:{sorted(extra)}")
         if rec.get("outcome") not in AUDIT_OUTCOMES:

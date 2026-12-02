@@ -24,7 +24,9 @@ flowchart TD
     E --> F["counts, bytes, duration, sqlstate"]
     E2 --> F
     E3 --> F
-    F --> G["append one JSON line, file mode 0600"]
+    F --> S["with a key: prev = last sig, sig = HMAC(record)"]
+    S --> R["rotate first if the line would pass the size limit"]
+    R --> G["append one JSON line, file mode 0600"]
     G --> H{"write failed?"}
     H -- yes --> I["withhold result"]
     H -- no --> J["return result"]
@@ -48,4 +50,6 @@ flowchart TD
 ## Twists
 
 - "Who called?" `caller` is the token ID in HTTP mode, `stdio` otherwise.
+- "Someone with shell access edits or deletes a line?" With `PG_MCP_AUDIT_HMAC_KEY`, each record carries `sig` = HMAC over the record including `prev`, the previous `sig`. An edit breaks that record's `sig`; a deletion breaks the next record's `prev`. `python -m pg_mcp.audit` reports both. Truncating the tail is not visible from the file alone. Tests: `tests/test_audit_integrity.py`.
+- "The disk fills?" The file rotates at `PG_MCP_AUDIT_MAX_BYTES` and keeps `PG_MCP_AUDIT_BACKUPS` copies; a failed rotation withholds the result like any failed write.
 - "Tamper evidence?" Not provided; ship the file to a log store if you need it.

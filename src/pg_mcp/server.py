@@ -14,7 +14,7 @@ import asyncpg
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
-from pg_mcp.audit import AuditLog, build_record
+from pg_mcp.audit import AuditLog, build_record, startup_check
 from pg_mcp.output import truncate_utf8, untrusted_block
 from pg_mcp.sql_guard import check_sql
 
@@ -198,7 +198,7 @@ class _Call:
         )
         try:
             AUDIT.write(record)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log.error("audit write failed: %s", exc.__class__.__name__)
             return False
         return True
@@ -596,6 +596,8 @@ atexit.register(_shutdown_pool)
 
 
 def main():
+    # bad audit settings stop startup; an unset signing key is one warning here, not one per record
+    startup_check()
     transport = os.getenv("PG_MCP_TRANSPORT", "stdio")
     if transport == "stdio":
         mcp.run(transport="stdio")

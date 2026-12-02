@@ -3,7 +3,8 @@
 Every tool call (`inspect_schema`, `query`, `search_books`) appends one JSON object on one line to the audit file. Refused, failed and cancelled calls are recorded too, and so are HTTP requests refused by the rate limit.
 
 - Path: `PG_MCP_AUDIT_LOG`, default `pg-mcp-audit.jsonl` in the server's working directory.
-- The file is created with mode `0600` and only ever appended to.
+- The file is created with mode `0600` and only ever appended to; rotated copies keep that mode.
+- Rotated by size and, with a key, signed as a chain: see [Rotation and signing](#rotation-and-signing).
 - If a record cannot be written, the tool returns `Error: the audit record could not be written, so the result is withheld.` instead of the result. A call that already failed still raises its error.
 
 Code: [`src/pg_mcp/audit.py`](../src/pg_mcp/audit.py) (record and writer), `redact_sql` in [`src/pg_mcp/sql_guard.py`](../src/pg_mcp/sql_guard.py). Tests: [`tests/test_audit.py`](../tests/test_audit.py).
@@ -24,6 +25,8 @@ Code: [`src/pg_mcp/audit.py`](../src/pg_mcp/audit.py) (record and writer), `reda
 | `output_bytes` | int | UTF-8 size of the text returned to the agent |
 | `duration_ms` | number | Wall time of the call inside the server |
 | `sqlstate` | string | Only on database errors: the Postgres SQLSTATE code, e.g. `42501` |
+| `prev` | string | Only with `PG_MCP_AUDIT_HMAC_KEY`: the `sig` of the record before this one (64 zeros for the first record of a chain) |
+| `sig` | string | Only with `PG_MCP_AUDIT_HMAC_KEY`: HMAC-SHA256, hex, over every other field of this record (including `prev`) as sorted compact JSON |
 | `rejected` | int | Only on `rate_limited`: how many `429`s this record covers. The first `429` for a caller is written at once; later ones are counted and written with the next `429` at least a minute after the previous record, so a flood cannot fill the file |
 | `client` | string | Only on `rate_limited` for requests without a valid token: the TCP peer address (behind a proxy, the proxy's) |
 
@@ -37,6 +40,31 @@ For `query` the SQL is the agent's. For `inspect_schema` and `search_books` it i
 {"ts":"2026-11-27T15:04:31.554+00:00","tool":"query","caller":"stdio","outcome":"error","sql":"SELECT * FROM staff_salaries","sql_sha256":"c41d...0b","sql_unparsed":false,"param_count":0,"rows":0,"output_bytes":201,"duration_ms":2.40,"sqlstate":"42501"}
 {"ts":"2026-11-27T15:05:02.110+00:00","tool":null,"caller":"analyst-laptop","outcome":"rate_limited","sql":null,"sql_sha256":null,"sql_unparsed":false,"param_count":0,"rows":0,"output_bytes":0,"duration_ms":0.0,"rejected":1}
 ```
+
+## Rotation and signing
+
+Code: `AuditLog.write`, `verify_main` in [`src/pg_mcp/audit.py`](../src/pg_mcp/audit.py). Tests: [`tests/test_audit_integrity.py`](../tests/test_audit_integrity.py).
+
+Rotation. Before a record would take the file past `PG_MCP_AUDIT_MAX_BYTES` (default 10 MB, `0` = never), the file is renamed to `<path>.1`, the older copies move up one number, and the copy past `PG_MCP_AUDIT_BACKUPS` (default 10) is dropped. A record larger than the limit goes alone into a fresh file. If a rename fails, the record is not written and the result is withheld, as for any failed write.
+
+Signing. With `PG_MCP_AUDIT_HMAC_KEY` set (at least 32 characters; for example `python -c "import secrets; print(secrets.token_hex(32))"`), each record gets `prev` and `sig`. The chain continues across rotation and restarts: a new process reads the last record of the file (or of `<path>.1`) and chains from it. Without the key, records are written unsigned exactly as before and startup logs one warning. A bad key or bad rotation setting stops startup.
+
+Check a file and its rotated copies, oldest first:
+
+```bash
+PG_MCP_AUDIT_HMAC_KEY=... python -m pg_mcp.audit ./pg-mcp-audit.jsonl   # or: pg-mcp-audit-verify [PATH]
+```
+
+It prints one line per problem with `file:line` and exits `0` when every record is signed and the chain is intact, `1` when not, `2` on a usage error (no key, no file). Problems it reports:
+
+| What was done to the file | What verify says |
+|---|---|
+| A field of a record changed | `signature does not match` on that line |
+| A record deleted, inserted or moved | `chain broken` on the next record |
+| A rotated file deleted from the middle | `chain broken` on the first record after the gap |
+| An unsigned or unreadable line added | `unsigned record` or `not a JSON record` |
+
+What it cannot show: records cut from the end of the newest file (keep the last `sig` it prints somewhere else and compare), records cut from the start of the oldest file (that looks the same as rotation, so it is printed as a note, not a failure), or anything done by someone who holds the key. Use one key per chain; after changing it, old records verify only with the old key. One server process writes each file.
 
 ## Redaction
 
@@ -52,4 +80,4 @@ Never written: parameter values, tool arguments, result rows, Postgres error mes
 
 - `sql_sha256` is a plain hash. Someone holding the log can confirm a guess of the exact SQL text, including its literals, by hashing the guess. Treat the file as sensitive and keep the `0600` mode.
 - Identifiers are kept (table and column names, aliases). An alias written as `SELECT 1 AS "secret"` is stored.
-- The file is not rotated or signed; ship it to your log system if you need retention or tamper evidence.
+- Rotation drops the oldest copy, and the chain cannot show truncation at either end (see above); ship the files to your log system if you need longer retention or stronger tamper evidence.

@@ -134,7 +134,7 @@ Read-only is a property of the database role and the transaction, so it does not
 | Statement timeout | [server.py `_read_only`](src/pg_mcp/server.py), used by every tool | Long-running queries (`pg_sleep`) | [test_containment.py `test_pg_sleep_is_cancelled_by_statement_timeout`](tests/integration/test_containment.py), [test_read_only_tools.py](tests/integration/test_read_only_tools.py) |
 | Row cap and byte cap | [server.py `query`](src/pg_mcp/server.py), [output.py](src/pg_mcp/output.py) | Huge results, `LIMIT ALL`, trailing `--`, wide rows | [test_containment.py `test_limit_bypass_attempts_stay_capped`](tests/integration/test_containment.py), [tests/test_query_cap.py](tests/test_query_cap.py), [tests/test_output.py](tests/test_output.py) |
 | Untrusted-data fence | [output.py `untrusted_block`](src/pg_mcp/output.py) | Database text passing as instructions; a row faking the end of the block | [test_output.py `test_a_row_cannot_close_the_fence`](tests/test_output.py) |
-| Audit log | [audit.py](src/pg_mcp/audit.py) | Calls without a record; values leaking into the record | [tests/test_audit.py](tests/test_audit.py) |
+| Audit log | [audit.py](src/pg_mcp/audit.py) | Calls without a record; values leaking into the record; with `PG_MCP_AUDIT_HMAC_KEY`, edited, deleted or reordered records going unnoticed; a file growing without bound (size rotation) | [tests/test_audit.py](tests/test_audit.py), [tests/test_audit_integrity.py](tests/test_audit_integrity.py) |
 | HTTP bearer tokens | [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py), [http_app.py `filter_tools_list_per_token`](src/pg_mcp/http_app.py) | Unauthenticated requests (401), tools outside a token's list (403); `tools/list` shows a token only its tools | [tests/test_http_auth.py](tests/test_http_auth.py) |
 | HTTP rate limit | [ratelimit.py](src/pg_mcp/ratelimit.py), [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py) | One token or one unauthenticated address flooding the server (429 with `Retry-After`, audited) | [tests/test_rate_limit.py](tests/test_rate_limit.py) |
 
@@ -262,6 +262,9 @@ Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp
 | `PG_MCP_POOL_MAX` | `5` (stdio), `10` (http) | Most connections the pool opens, which is also the most agent queries running at once; whole number from 1 to 50. Any other value stops startup. Sizing: [docs/load/concurrency-2026-11-28.md](docs/load/concurrency-2026-11-28.md#recommended-settings) |
 | `PG_MCP_POOL_ACQUIRE_TIMEOUT_S` | `10` | Seconds a call waits for a free pooled connection. After that it fails with `Error: the server is busy, ...` and the audit line `outcome: "pool_timeout"`; any number above 0 |
 | `PG_MCP_AUDIT_LOG` | `./pg-mcp-audit.jsonl` | Audit file |
+| `PG_MCP_AUDIT_MAX_BYTES` | `10000000` | Rotate the audit file before a record would take it past this size; `0` never rotates, otherwise at least 1024. Any other value stops startup |
+| `PG_MCP_AUDIT_BACKUPS` | `10` | Rotated audit files kept (`.1` newest); the oldest is dropped. Whole number from 1 to 1000 |
+| `PG_MCP_AUDIT_HMAC_KEY` | unset | Key (at least 32 characters) for the HMAC chain over audit records; check with `python -m pg_mcp.audit [PATH]` or `pg-mcp-audit-verify`. Unset: records are unsigned and startup logs one warning ([docs/audit-log.md](docs/audit-log.md#rotation-and-signing)) |
 | `PG_MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `PG_MCP_HTTP_HOST`, `PG_MCP_HTTP_PORT` | `127.0.0.1`, `8000` | HTTP bind |
 | `PG_MCP_TOKENS` | unset | Required in HTTP mode: `{"<id>": {"sha256": "...", "tools": [...]}}`. A token may call only its `tools` (403 otherwise), and `tools/list` shows it only those |
@@ -286,7 +289,7 @@ Each key function has a `#` header (`What it does`, `Catch it`, `Card`) and one 
 | [auth check](docs/cards/auth-check.md) | [src/pg_mcp/auth.py](src/pg_mcp/auth.py) | Hash the presented token, constant-time compare with every stored hash, 401 before 403 |
 | [audit writer](docs/cards/audit-writer.md) | [src/pg_mcp/audit.py](src/pg_mcp/audit.py) | Store the query's shape (literals as `?`) and a hash, never values; withhold the result if the record fails |
 
-Other modules: [src/pg_mcp/sql_guard.py](src/pg_mcp/sql_guard.py) (sqlglot checks and redaction), [src/pg_mcp/output.py](src/pg_mcp/output.py) (fence and byte cap), [src/pg_mcp/http_app.py](src/pg_mcp/http_app.py) (HTTP transport).
+Other modules: [src/pg_mcp/sql_guard.py](src/pg_mcp/sql_guard.py) (sqlglot checks and redaction), [src/pg_mcp/output.py](src/pg_mcp/output.py) (fence and byte cap), [src/pg_mcp/http_app.py](src/pg_mcp/http_app.py) (HTTP transport), [src/pg_mcp/ratelimit.py](src/pg_mcp/ratelimit.py) (HTTP rate limits).
 
 ## About the coder
 
