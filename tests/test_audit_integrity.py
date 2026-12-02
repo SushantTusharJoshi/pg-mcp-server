@@ -289,6 +289,7 @@ def test_verify_command_exit_codes(key, tmp_path):
     _write(AuditLog(str(path)), 4)
     ok = _cli(path, key)
     assert ok.returncode == 0 and "OK: 4 signed record(s)" in ok.stdout
+    assert f"last sig: {json.loads(_lines(path)[-1])['sig']}" in ok.stdout
 
     lines = _lines(path)
     del lines[1]

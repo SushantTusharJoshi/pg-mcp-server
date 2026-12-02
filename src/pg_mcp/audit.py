@@ -317,6 +317,8 @@ def verify_main(argv: list[str] | None = None) -> int:
         print(f"FAILED: {len(problems)} problem(s) in {len(files)} file(s), {count} signed record(s) read")
         return 1
     print(f"OK: {count} signed record(s) in {len(files)} file(s), chain intact")
+    # compare with a copy kept elsewhere to notice records cut from the end
+    print(f"last sig: {_last_sig_on_disk(files[-1])}")
     return 0
 
 

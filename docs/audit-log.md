@@ -55,7 +55,7 @@ Check a file and its rotated copies, oldest first:
 PG_MCP_AUDIT_HMAC_KEY=... python -m pg_mcp.audit ./pg-mcp-audit.jsonl   # or: pg-mcp-audit-verify [PATH]
 ```
 
-It prints one line per problem with `file:line` and exits `0` when every record is signed and the chain is intact, `1` when not, `2` on a usage error (no key, no file). Problems it reports:
+It prints one line per problem with `file:line`, or `OK` and the last record's `sig`, and exits `0` when every record is signed and the chain is intact, `1` when not, `2` on a usage error (no key, no file). Problems it reports:
 
 | What was done to the file | What verify says |
 |---|---|
