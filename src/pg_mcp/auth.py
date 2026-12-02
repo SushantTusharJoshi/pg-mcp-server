@@ -120,7 +120,8 @@ def _error(status: int, message: str, headers: dict | None = None) -> JSONRespon
 
 
 def _client_address(scope) -> str:
-    """The TCP peer. Behind a proxy this is the proxy; X-Forwarded-For is not trusted (anyone can send it)."""
+    """The TCP peer. Behind a proxy this is the proxy. X-Forwarded-For is not trusted (anyone can send it):
+    run_http starts uvicorn with proxy_headers=False, so the ASGI client is never taken from a header."""
     client = scope.get("client")
     return str(client[0]) if client else "unknown"
 

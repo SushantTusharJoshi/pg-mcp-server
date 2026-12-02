@@ -91,5 +91,9 @@ def run_http(mcp: FastMCP) -> None:
 
     host, port = http_settings()
     app = build_app(mcp)
-    # uvicorn's access log records method, path and status only, never headers
-    uvicorn.run(app, host=host, port=port, log_level=os.getenv("PG_MCP_LOG_LEVEL", "info"))
+    # uvicorn's access log records method, path and status only, never headers.
+    # proxy_headers off: uvicorn would otherwise take the client address from X-Forwarded-For
+    # sent from 127.0.0.1, i.e. from any local client, and the per-address rate limit would
+    # key on a value the client chooses
+    uvicorn.run(app, host=host, port=port, log_level=os.getenv("PG_MCP_LOG_LEVEL", "info"),
+                proxy_headers=False, forwarded_allow_ips="")

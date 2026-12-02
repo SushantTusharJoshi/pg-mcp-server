@@ -28,7 +28,7 @@ Code: [`src/pg_mcp/audit.py`](../src/pg_mcp/audit.py) (record and writer), `reda
 | `prev` | string | Only with `PG_MCP_AUDIT_HMAC_KEY`: the `sig` of the record before this one (64 zeros for the first record of a chain) |
 | `sig` | string | Only with `PG_MCP_AUDIT_HMAC_KEY`: HMAC-SHA256, hex, over every other field of this record (including `prev`) as sorted compact JSON |
 | `rejected` | int | Only on `rate_limited`: how many `429`s this record covers. The first `429` for a caller is written at once; later ones are counted and written with the next `429` at least a minute after the previous record, so a flood cannot fill the file |
-| `client` | string | Only on `rate_limited` for requests without a valid token: the TCP peer address (behind a proxy, the proxy's) |
+| `client` | string | Only on `rate_limited` for requests without a valid token: the TCP peer address (behind a proxy, the proxy's). `X-Forwarded-For` and `Forwarded` are ignored, so a client cannot choose this value |
 
 For `query` the SQL is the agent's. For `inspect_schema` and `search_books` it is the SQL the server wrote; the table name, search term and filters are bound parameters and are not stored.
 
