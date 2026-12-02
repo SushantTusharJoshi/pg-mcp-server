@@ -136,12 +136,13 @@ Read-only is a property of the database role and the transaction, so it does not
 | Untrusted-data fence | [output.py `untrusted_block`](src/pg_mcp/output.py) | Database text passing as instructions; a row faking the end of the block | [test_output.py `test_a_row_cannot_close_the_fence`](tests/test_output.py) |
 | Audit log | [audit.py](src/pg_mcp/audit.py) | Calls without a record; values leaking into the record | [tests/test_audit.py](tests/test_audit.py) |
 | HTTP bearer tokens | [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py), [http_app.py `filter_tools_list_per_token`](src/pg_mcp/http_app.py) | Unauthenticated requests (401), tools outside a token's list (403); `tools/list` shows a token only its tools | [tests/test_http_auth.py](tests/test_http_auth.py) |
+| HTTP rate limit | [ratelimit.py](src/pg_mcp/ratelimit.py), [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py) | One token or one unauthenticated address flooding the server (429 with `Retry-After`, audited) | [tests/test_rate_limit.py](tests/test_rate_limit.py) |
 
 The SQL containment corpus ([tests/sql_corpus.py](tests/sql_corpus.py)) runs in CI against a real `postgres:16` service container seeded from `seed/init.sql` (`integration` job in [ci.yml](.github/workflows/ci.yml)); the job fails if any case gets through. The same job then loads [seed/sample_clinic.sql](seed/sample_clinic.sql) into a second database and runs [test_generic_clinic.py](tests/integration/test_generic_clinic.py) in generic mode: write refusals, the read-only transaction, the role's grants and revokes, the timeout, both caps and the audit record, on a schema the code has never seen.
 
 Under concurrency (1 to 400 simultaneous callers, in-process and over HTTP) the same guarantees were checked by [scripts/load/harness.py](scripts/load/harness.py); method, results, the breaking point and recommended settings are in [docs/load/concurrency-2026-11-28.md](docs/load/concurrency-2026-11-28.md).
 
-Residual risks, in short: the agent can read every row of the granted tables; the fence is a label, not enforcement; one huge value is built in memory before the byte cap trims it; there is no rate limit; HTTP tokens are static; in stdio mode the only identity is the local OS user; Amazon RDS is untested. The full threat model, the Nov 4 audit findings and their status, and how to report a vulnerability are in [SECURITY.md](SECURITY.md).
+Residual risks, in short: the agent can read every row of the granted tables; the fence is a label, not enforcement; one huge value is built in memory before the byte cap trims it; the HTTP rate limit is per process and stdio has none; HTTP tokens are static; in stdio mode the only identity is the local OS user; Amazon RDS is untested. The full threat model, the Nov 4 audit findings and their status, and how to report a vulnerability are in [SECURITY.md](SECURITY.md).
 
 ### Monitoring
 
@@ -189,6 +190,7 @@ In generic mode (`PG_MCP_BOOKSTORE_TOOLS=0`) list only `query` and `inspect_sche
 Each point below has a test in [tests/test_http_auth.py](tests/test_http_auth.py):
 
 - Missing or wrong token: `401` (`test_missing_token_is_401`, `test_wrong_token_is_401`). A `tools/call` for a tool outside the token's list: `403` (`test_disallowed_tool_is_403`, `test_batch_with_a_disallowed_tool_is_403`).
+- Rate limit, in process memory: over `PG_MCP_RATE_LIMIT_PER_MIN` requests a minute for one token (default 120), or `PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN` for one client address without a valid token (default 10), the answer is `429` with `Retry-After` and an audit record `outcome: "rate_limited"`, checked before `401` and `403` ([ratelimit.py](src/pg_mcp/ratelimit.py), tests in [tests/test_rate_limit.py](tests/test_rate_limit.py)). Each server process keeps its own count, and behind a proxy all clients without a token share the proxy's address.
 - `tools/list` shows each token only the tools it may call (`test_tools_list_differs_per_token`); the list is a convenience, the `403` above is the check (`test_unlisted_tools_are_still_refused`).
 - Tokens are compared in constant time (`test_compare_is_constant_time_and_checks_every_entry`), never logged (`test_tokens_never_logged`), never echoed in errors (`test_error_responses_do_not_echo_the_token`); the token ID is recorded as the audit caller (`test_allowed_tool_runs_and_audit_names_the_token`).
 - Binds `127.0.0.1` by default (`test_default_bind_is_loopback`; `PG_MCP_HTTP_HOST`, `PG_MCP_HTTP_PORT`). For any other bind, set `PG_MCP_ALLOWED_HOSTS` ([http_app.py](src/pg_mcp/http_app.py) turns on the Host-header check) and put a TLS proxy in front.
@@ -264,6 +266,8 @@ Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp
 | `PG_MCP_HTTP_HOST`, `PG_MCP_HTTP_PORT` | `127.0.0.1`, `8000` | HTTP bind |
 | `PG_MCP_TOKENS` | unset | Required in HTTP mode: `{"<id>": {"sha256": "...", "tools": [...]}}`. A token may call only its `tools` (403 otherwise), and `tools/list` shows it only those |
 | `PG_MCP_ALLOWED_HOSTS` | unset | Host header allowlist for non-loopback binds |
+| `PG_MCP_RATE_LIMIT_PER_MIN` | `120` | HTTP: requests a minute per token, bursts up to the same number; then `429` with `Retry-After`. Whole number from 1 to 100000; any other value stops startup |
+| `PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN` | `10` | HTTP: requests a minute per client address for requests without a valid token; same rules |
 
 ## Amazon RDS (unverified)
 

@@ -3,19 +3,35 @@
 from __future__ import annotations
 
 import os
+import time
+from collections.abc import Callable
 
 from mcp import types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from pg_mcp.auth import TOOLS_STATE_KEY, BearerAuthMiddleware, load_tokens
+from pg_mcp.ratelimit import RateLimiter, RateLimits
+from pg_mcp.server import AUDIT, _int_setting
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
+# requests per minute: per bearer token, and per client address for requests without a valid token
+RATE_LIMIT_DEFAULT_PER_MIN = 120
+RATE_LIMIT_UNAUTH_DEFAULT_PER_MIN = 10
+RATE_LIMIT_MAX_PER_MIN = 100_000
 
 
 def http_settings() -> tuple[str, int]:
     return os.getenv("PG_MCP_HTTP_HOST", DEFAULT_HOST), int(os.getenv("PG_MCP_HTTP_PORT", str(DEFAULT_PORT)))
+
+
+def rate_limit_settings() -> tuple[int, int]:
+    """(per token, per client address without a valid token), requests per minute; bad values stop startup."""
+    return (
+        _int_setting("PG_MCP_RATE_LIMIT_PER_MIN", RATE_LIMIT_DEFAULT_PER_MIN, 1, RATE_LIMIT_MAX_PER_MIN),
+        _int_setting("PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN", RATE_LIMIT_UNAUTH_DEFAULT_PER_MIN, 1, RATE_LIMIT_MAX_PER_MIN),
+    )
 
 
 def _caller_tools(mcp: FastMCP) -> frozenset[str] | None:
@@ -45,11 +61,14 @@ def filter_tools_list_per_token(mcp: FastMCP) -> None:
     mcp._mcp_server.list_tools()(list_tools_for_caller)
 
 
-def build_app(mcp: FastMCP, tokens_json: str | None = None):
-    """The FastMCP streamable HTTP app behind the bearer-token middleware."""
+def build_app(mcp: FastMCP, tokens_json: str | None = None, clock: Callable[[], float] | None = None):
+    """The FastMCP streamable HTTP app behind the bearer-token middleware and its rate limits."""
     raw = tokens_json if tokens_json is not None else os.getenv("PG_MCP_TOKENS")
     known = {t.name for t in mcp._tool_manager.list_tools()}
     entries = load_tokens(raw, known)
+    per_token, per_client = rate_limit_settings()
+    clock = clock or time.monotonic
+    limits = RateLimits(RateLimiter(per_token, clock), RateLimiter(per_client, clock), AUDIT.write)
 
     # Each POST stands alone: no server-side session to bind to a token.
     mcp.settings.stateless_http = True
@@ -64,7 +83,7 @@ def build_app(mcp: FastMCP, tokens_json: str | None = None):
         )
     filter_tools_list_per_token(mcp)
     mcp._session_manager = None  # a session manager runs once; build a fresh one per app
-    return BearerAuthMiddleware(mcp.streamable_http_app(), entries)
+    return BearerAuthMiddleware(mcp.streamable_http_app(), entries, limits)
 
 
 def run_http(mcp: FastMCP) -> None:

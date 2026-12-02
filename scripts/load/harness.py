@@ -345,6 +345,8 @@ class Http:
             PG_MCP_TOKENS=self.tokens_json,
             PG_MCP_AUDIT_LOG=audit_path,
             PG_MCP_LOG_LEVEL="warning",
+            # measure the pool, not the per-token rate limit (src/pg_mcp/ratelimit.py)
+            PG_MCP_RATE_LIMIT_PER_MIN="100000",
             LOAD_POOL_MAX=str(self.args.pool_max or ""),
             # the server under test is this checkout, not whatever pg_mcp is installed
             PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT / "src"), env.get("PYTHONPATH")])),

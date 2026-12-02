@@ -28,7 +28,7 @@ def audit_path() -> str:
 # Card:         docs/cards/audit-writer.md
 def build_record(
     *,
-    tool: str,
+    tool: str | None,
     sql: str | None,
     param_count: int,
     rows: int,
@@ -65,6 +65,21 @@ def build_record(
     if sqlstate:
         record["sqlstate"] = sqlstate
     # RETURN: counts and codes only; the server withholds the result if write() fails
+    return record
+
+
+def build_rate_limited_record(*, caller: str, client: str | None, rejected: int) -> dict:
+    """An HTTP request refused with 429 before any tool ran (rate limit, ratelimit.py).
+
+    Same fields as a tool record, with no tool and no SQL. `rejected` is how many 429s
+    this record covers for the caller (at most one record per caller per minute).
+    `client` is the remote address, only for requests without a valid token.
+    """
+    record = build_record(tool=None, sql=None, param_count=0, rows=0, output_bytes=0,
+                          duration_ms=0.0, outcome="rate_limited", caller=caller)
+    if client is not None:
+        record["client"] = client
+    record["rejected"] = rejected
     return record
 
 

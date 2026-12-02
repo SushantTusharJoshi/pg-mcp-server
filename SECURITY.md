@@ -8,7 +8,7 @@ pg-mcp-server gives an AI agent read access to a PostgreSQL database. The agent 
 |---|---|---|
 | The agent, possibly steered by a prompt injection | Send any SQL text and parameters to `query`, any arguments to the other tools | Data integrity, tables outside the allowlist, other database sessions, server files, availability |
 | Whoever can write rows the agent reads | Put instruction-like text in a book title or other column | The agent's next decisions |
-| A network client (HTTP mode only) | Send requests to the HTTP endpoint | Tool access without a valid token, tools outside a token's list |
+| A network client (HTTP mode only) | Send requests to the HTTP endpoint | Tool access without a valid token, tools outside a token's list, availability under a flood of requests |
 | Someone who reads the audit file or logs | Read what was recorded | Parameter values, literals in SQL, row data, tokens |
 
 Out of scope: a compromised host or Postgres superuser, and the operator's own choice of what to put in the granted tables.
@@ -28,6 +28,7 @@ Out of scope: a compromised host or Postgres superuser, and the operator's own c
 | 9 | Audit log ([`audit.py`](src/pg_mcp/audit.py), [format](docs/audit-log.md)) | Calls without a record (result withheld if the write fails); values reaching the log | [`tests/test_audit.py`](tests/test_audit.py) |
 | 10 | HTTP bearer tokens ([`auth.py`](src/pg_mcp/auth.py), [`http_app.py`](src/pg_mcp/http_app.py)) | Requests without a valid token (401), tool calls outside a token's list (403), ambiguous bodies (400), token leaks via logs or timing; `tools/list` shows a token only its own tools | [`tests/test_http_auth.py`](tests/test_http_auth.py), [`test_tools_list_differs_per_token`](tests/test_http_auth.py) |
 | 11 | Network defaults | Docker Postgres and the HTTP server are bound to `127.0.0.1`; FastMCP's Host-header check stays on | [`test_http_auth.py::test_default_bind_is_loopback`](tests/test_http_auth.py) |
+| 12 | HTTP rate limit ([`ratelimit.py`](src/pg_mcp/ratelimit.py)) | One token, or one client address sending requests without a valid token, flooding the server or guessing tokens: over `PG_MCP_RATE_LIMIT_PER_MIN` (default 120 a minute per token) or `PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN` (default 10 a minute per address) the request gets `429` with `Retry-After`, before the 401 and 403 checks, and an audit record `outcome: "rate_limited"` (at most one per caller per minute, counting the rest) | [`tests/test_rate_limit.py`](tests/test_rate_limit.py) |
 
 The corpus behind layers 2 to 7 is [`tests/sql_corpus.py`](tests/sql_corpus.py). CI runs it against a `postgres:16` service seeded from `seed/init.sql`, and the job fails if any case gets through. Cases the database alone would run are listed in `DB_ALLOWS_CONTAINED_ELSEWHERE` with the layer that contains them.
 
@@ -64,13 +65,14 @@ A stress test of `67d03f8` with 1 to 400 simultaneous callers, in-process and ov
 | `inspect_schema` and `search_books` ran without `BEGIN READ ONLY` and without the statement timeout (only `query` had them) | Every tool runs inside `_read_only` (layers 3 and 5). Tests: [`tests/test_read_only.py`](tests/test_read_only.py), [`integration/test_read_only_tools.py`](tests/integration/test_read_only_tools.py) |
 | A zero or negative `QUERY_ROW_LIMIT` turned the row cap off | Below 1 stops startup with a clear error (layer 6); refusing was chosen over clamping to 1 so a typo is seen instead of every query silently returning one row. Tests: [`tests/test_config.py`](tests/test_config.py) |
 | `tools/list` was not filtered per token | In HTTP mode it shows only the calling token's tools; calls outside the list are still 403 (layer 10). Tests: [`tests/test_http_auth.py`](tests/test_http_auth.py) |
+| There was no rate limit | HTTP mode has in-process per-token and per-address limits with `429` and `Retry-After`, audited (layer 12). Tests: [`tests/test_rate_limit.py`](tests/test_rate_limit.py) |
 
 ## Residual risks
 
 - Reads inside the allowlist are unrestricted. The agent can read every row and column of `authors`, `genres` and `books`. Grant columns or use views if that is too much.
 - The fence is a label. It tells a model which text is data; it cannot force the model to ignore instructions in that text.
 - Memory: the byte cap trims output, but one very large value (`SELECT repeat('x', 500000000)`) is still built by Postgres and received by the server before trimming. The statement timeout bounds time, not memory.
-- Load: a query can use a lot of database CPU for up to `STATEMENT_TIMEOUT_MS`, on each pooled connection (`PG_MCP_POOL_MAX`, default 5 for stdio and 10 for HTTP, at most 50). There is no rate limit. Callers beyond the pool wait for a connection for at most `PG_MCP_POOL_ACQUIRE_TIMEOUT_S` (default 10 s) and then fail with a generic "server is busy" error and an audit line `outcome: "pool_timeout"`, so a pool full of slow queries still blocks new work for up to `STATEMENT_TIMEOUT_MS`; over HTTP a client that disconnects does not cancel its call. Measured limits and settings: [`docs/load/concurrency-2026-11-28.md`](docs/load/concurrency-2026-11-28.md).
+- Load: a query can use a lot of database CPU for up to `STATEMENT_TIMEOUT_MS`, on each pooled connection (`PG_MCP_POOL_MAX`, default 5 for stdio and 10 for HTTP, at most 50). HTTP mode limits how many requests each token sends a minute (layer 12), not how heavy each one is, and stdio mode has no rate limit. The limit lives in process memory: several server processes behind a load balancer each allow the full rate, a restart resets it, and behind a proxy every client without a valid token shares the proxy's address (`X-Forwarded-For` is not trusted). Callers beyond the pool wait for a connection for at most `PG_MCP_POOL_ACQUIRE_TIMEOUT_S` (default 10 s) and then fail with a generic "server is busy" error and an audit line `outcome: "pool_timeout"`, so a pool full of slow queries still blocks new work for up to `STATEMENT_TIMEOUT_MS`; over HTTP a client that disconnects does not cancel its call. Measured limits and settings: [`docs/load/concurrency-2026-11-28.md`](docs/load/concurrency-2026-11-28.md).
 - The parser's function denylist cannot be complete. Layers 3 and 4 are the boundary; the denylist only improves refusals.
 - sqlglot may refuse valid Postgres it cannot parse (fails closed), and accepting SQL is not a proof that it is safe.
 - The audit record is written after the query runs. When the write fails, the result is withheld, but the query has already executed.
