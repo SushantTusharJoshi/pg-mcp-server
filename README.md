@@ -135,7 +135,7 @@ Read-only is a property of the database role and the transaction, so it does not
 | Row cap and byte cap | [server.py `query`](src/pg_mcp/server.py), [output.py](src/pg_mcp/output.py) | Huge results, `LIMIT ALL`, trailing `--`, wide rows | [test_containment.py `test_limit_bypass_attempts_stay_capped`](tests/integration/test_containment.py), [tests/test_query_cap.py](tests/test_query_cap.py), [tests/test_output.py](tests/test_output.py) |
 | Untrusted-data fence | [output.py `untrusted_block`](src/pg_mcp/output.py) | Database text passing as instructions; a row faking the end of the block | [test_output.py `test_a_row_cannot_close_the_fence`](tests/test_output.py) |
 | Audit log | [audit.py](src/pg_mcp/audit.py) | Calls without a record; values leaking into the record | [tests/test_audit.py](tests/test_audit.py) |
-| HTTP bearer tokens | [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py) | Unauthenticated requests (401), tools outside a token's list (403) | [tests/test_http_auth.py](tests/test_http_auth.py) |
+| HTTP bearer tokens | [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py), [http_app.py `filter_tools_list_per_token`](src/pg_mcp/http_app.py) | Unauthenticated requests (401), tools outside a token's list (403); `tools/list` shows a token only its tools | [tests/test_http_auth.py](tests/test_http_auth.py) |
 
 The SQL containment corpus ([tests/sql_corpus.py](tests/sql_corpus.py)) runs in CI against a real `postgres:16` service container seeded from `seed/init.sql` (`integration` job in [ci.yml](.github/workflows/ci.yml)); the job fails if any case gets through. The same job then loads [seed/sample_clinic.sql](seed/sample_clinic.sql) into a second database and runs [test_generic_clinic.py](tests/integration/test_generic_clinic.py) in generic mode: write refusals, the read-only transaction, the role's grants and revokes, the timeout, both caps and the audit record, on a schema the code has never seen.
 
@@ -189,6 +189,7 @@ In generic mode (`PG_MCP_BOOKSTORE_TOOLS=0`) list only `query` and `inspect_sche
 Each point below has a test in [tests/test_http_auth.py](tests/test_http_auth.py):
 
 - Missing or wrong token: `401` (`test_missing_token_is_401`, `test_wrong_token_is_401`). A `tools/call` for a tool outside the token's list: `403` (`test_disallowed_tool_is_403`, `test_batch_with_a_disallowed_tool_is_403`).
+- `tools/list` shows each token only the tools it may call (`test_tools_list_differs_per_token`); the list is a convenience, the `403` above is the check (`test_unlisted_tools_are_still_refused`).
 - Tokens are compared in constant time (`test_compare_is_constant_time_and_checks_every_entry`), never logged (`test_tokens_never_logged`), never echoed in errors (`test_error_responses_do_not_echo_the_token`); the token ID is recorded as the audit caller (`test_allowed_tool_runs_and_audit_names_the_token`).
 - Binds `127.0.0.1` by default (`test_default_bind_is_loopback`; `PG_MCP_HTTP_HOST`, `PG_MCP_HTTP_PORT`). For any other bind, set `PG_MCP_ALLOWED_HOSTS` ([http_app.py](src/pg_mcp/http_app.py) turns on the Host-header check) and put a TLS proxy in front.
 - This is a static-token simplification of the OAuth 2.1-based authorization that the MCP specification describes for HTTP. It suits one operator with a few known clients ([SECURITY.md](SECURITY.md#http-mode-is-a-simplification)).
@@ -261,7 +262,7 @@ Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp
 | `PG_MCP_AUDIT_LOG` | `./pg-mcp-audit.jsonl` | Audit file |
 | `PG_MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `PG_MCP_HTTP_HOST`, `PG_MCP_HTTP_PORT` | `127.0.0.1`, `8000` | HTTP bind |
-| `PG_MCP_TOKENS` | unset | Required in HTTP mode: `{"<id>": {"sha256": "...", "tools": [...]}}` |
+| `PG_MCP_TOKENS` | unset | Required in HTTP mode: `{"<id>": {"sha256": "...", "tools": [...]}}`. A token may call only its `tools` (403 otherwise), and `tools/list` shows it only those |
 | `PG_MCP_ALLOWED_HOSTS` | unset | Host header allowlist for non-loopback binds |
 
 ## Amazon RDS (unverified)

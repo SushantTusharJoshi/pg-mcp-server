@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 
+from mcp import types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from pg_mcp.auth import BearerAuthMiddleware, load_tokens
+from pg_mcp.auth import TOOLS_STATE_KEY, BearerAuthMiddleware, load_tokens
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -15,6 +16,33 @@ DEFAULT_PORT = 8000
 
 def http_settings() -> tuple[str, int]:
     return os.getenv("PG_MCP_HTTP_HOST", DEFAULT_HOST), int(os.getenv("PG_MCP_HTTP_PORT", str(DEFAULT_PORT)))
+
+
+def _caller_tools(mcp: FastMCP) -> frozenset[str] | None:
+    """The calling token's tools in HTTP mode, None outside an HTTP request (stdio)."""
+    try:
+        request = mcp._mcp_server.request_context.request
+    except LookupError:
+        return None
+    if request is None:
+        return None
+    # the middleware sets this on every request it lets through; without it, show nothing
+    return (request.scope.get("state") or {}).get(TOOLS_STATE_KEY, frozenset())
+
+
+def filter_tools_list_per_token(mcp: FastMCP) -> None:
+    """tools/list shows only the tools the calling bearer token may call; calls stay checked (403) by the middleware."""
+
+    async def list_tools_for_caller() -> types.ListToolsResult:
+        tools = await mcp.list_tools()
+        allowed = _caller_tools(mcp)
+        if allowed is not None:
+            tools = [t for t in tools if t.name in allowed]
+        # a ListToolsResult (not a bare list) adds to the SDK's tool cache instead of replacing it,
+        # so one token's listing never hides a tool definition another token's call looks up
+        return types.ListToolsResult(tools=tools)
+
+    mcp._mcp_server.list_tools()(list_tools_for_caller)
 
 
 def build_app(mcp: FastMCP, tokens_json: str | None = None):
@@ -34,6 +62,7 @@ def build_app(mcp: FastMCP, tokens_json: str | None = None):
             allowed_hosts=allowed_hosts,
             allowed_origins=[f"https://{h}" for h in allowed_hosts] + [f"http://{h}" for h in allowed_hosts],
         )
+    filter_tools_list_per_token(mcp)
     mcp._session_manager = None  # a session manager runs once; build a fresh one per app
     return BearerAuthMiddleware(mcp.streamable_http_app(), entries)
 

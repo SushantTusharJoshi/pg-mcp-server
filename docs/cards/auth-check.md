@@ -22,7 +22,8 @@ flowchart TD
     E -- no --> R2["400"]
     E -- yes --> F{"every tools/call allowed for this token?"}
     F -- no --> R3["403"]
-    F -- yes --> G["replay body to the MCP app, token ID in request state"]
+    F -- yes --> G["replay body to the MCP app, token ID and tools in request state"]
+    G --> H["tools/list answers with this token's tools only"]
 ```
 
 ## Slips (what changed)
@@ -41,6 +42,6 @@ flowchart TD
 
 ## Twists
 
-- "A token with access to `inspect_schema` only calls `tools/list`?" Allowed: listing is not calling. Test: `test_tools_list_needs_a_token_but_no_tool_right`.
+- "A token with access to `inspect_schema` only calls `tools/list`?" Allowed: listing is not calling, but the list shows only `inspect_schema` (`filter_tools_list_per_token` in `http_app.py` reads the token's tools from the request state the middleware set). Calls outside the list are still 403. Tests: `test_tools_list_needs_a_token_but_no_tool_right`, `test_tools_list_differs_per_token`, `test_unlisted_tools_are_still_refused`.
 - "Rotation?" Add a second entry with the new hash, move the client, remove the old entry, restart.
 - "Exposed beyond loopback?" Default bind is `127.0.0.1`; other binds need `PG_MCP_ALLOWED_HOSTS` and should sit behind TLS.

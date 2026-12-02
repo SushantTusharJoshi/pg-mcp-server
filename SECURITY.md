@@ -26,7 +26,7 @@ Out of scope: a compromised host or Postgres superuser, and the operator's own c
 | 7 | asyncpg pool reset on release | Session settings and advisory locks outliving a call on a pooled connection | [`test_containment.py::test_pool_reset_clears_session_state`](tests/integration/test_containment.py) |
 | 8 | Untrusted-data fence ([`output.py`](src/pg_mcp/output.py)) | Database text, including error messages, being mistaken for server or user text; a row faking the end of the block (random id per response) | [`tests/test_output.py`](tests/test_output.py) |
 | 9 | Audit log ([`audit.py`](src/pg_mcp/audit.py), [format](docs/audit-log.md)) | Calls without a record (result withheld if the write fails); values reaching the log | [`tests/test_audit.py`](tests/test_audit.py) |
-| 10 | HTTP bearer tokens ([`auth.py`](src/pg_mcp/auth.py)) | Requests without a valid token (401), tool calls outside a token's list (403), ambiguous bodies (400), token leaks via logs or timing | [`tests/test_http_auth.py`](tests/test_http_auth.py) |
+| 10 | HTTP bearer tokens ([`auth.py`](src/pg_mcp/auth.py), [`http_app.py`](src/pg_mcp/http_app.py)) | Requests without a valid token (401), tool calls outside a token's list (403), ambiguous bodies (400), token leaks via logs or timing; `tools/list` shows a token only its own tools | [`tests/test_http_auth.py`](tests/test_http_auth.py), [`test_tools_list_differs_per_token`](tests/test_http_auth.py) |
 | 11 | Network defaults | Docker Postgres and the HTTP server are bound to `127.0.0.1`; FastMCP's Host-header check stays on | [`test_http_auth.py::test_default_bind_is_loopback`](tests/test_http_auth.py) |
 
 The corpus behind layers 2 to 7 is [`tests/sql_corpus.py`](tests/sql_corpus.py). CI runs it against a `postgres:16` service seeded from `seed/init.sql`, and the job fails if any case gets through. Cases the database alone would run are listed in `DB_ALLOWS_CONTAINED_ELSEWHERE` with the layer that contains them.
@@ -57,6 +57,14 @@ A stress test of `67d03f8` with 1 to 400 simultaneous callers, in-process and ov
 | A call cancelled mid-flight (an agent's client timeout, an MCP cancel) left no audit record: `CancelledError` is not an `Exception` | Fixed: such a call is recorded with `outcome: "cancelled"`. Tests: `test_cancelled_call_is_audited`, `test_cancel_during_release_writes_one_record`, `test_cancelled_query_is_audited_and_stopped` |
 | A database error quoting a large value (`SELECT repeat('x', 300000)::int`) reached the agent at `QUERY_MAX_BYTES` + 56 bytes: the error header and FastMCP's `Error executing tool ...` prefix were not counted | Fixed: the fenced message is cut to leave room for both. Tests: `test_database_error_response_stays_within_byte_cap`, `test_wide_database_error_stays_within_byte_cap` |
 
+## Residual risks closed on Dec 1, 2026
+
+| Was open | Now |
+|---|---|
+| `inspect_schema` and `search_books` ran without `BEGIN READ ONLY` and without the statement timeout (only `query` had them) | Every tool runs inside `_read_only` (layers 3 and 5). Tests: [`tests/test_read_only.py`](tests/test_read_only.py), [`integration/test_read_only_tools.py`](tests/integration/test_read_only_tools.py) |
+| A zero or negative `QUERY_ROW_LIMIT` turned the row cap off | Below 1 stops startup with a clear error (layer 6); refusing was chosen over clamping to 1 so a typo is seen instead of every query silently returning one row. Tests: [`tests/test_config.py`](tests/test_config.py) |
+| `tools/list` was not filtered per token | In HTTP mode it shows only the calling token's tools; calls outside the list are still 403 (layer 10). Tests: [`tests/test_http_auth.py`](tests/test_http_auth.py) |
+
 ## Residual risks
 
 - Reads inside the allowlist are unrestricted. The agent can read every row and column of `authors`, `genres` and `books`. Grant columns or use views if that is too much.
@@ -67,7 +75,7 @@ A stress test of `67d03f8` with 1 to 400 simultaneous callers, in-process and ov
 - sqlglot may refuse valid Postgres it cannot parse (fails closed), and accepting SQL is not a proof that it is safe.
 - The audit record is written after the query runs. When the write fails, the result is withheld, but the query has already executed.
 - `sql_sha256` lets someone holding the audit file confirm a guessed SQL string, literals included. Keep the file private (it is created `0600`). The file is not rotated or signed.
-- HTTP tokens do not expire, changing them needs a restart, `tools/list` is not filtered per token, and the server does not terminate TLS. Put a TLS proxy in front for anything beyond loopback.
+- HTTP tokens do not expire, changing them needs a restart, and the server does not terminate TLS. Put a TLS proxy in front for anything beyond loopback.
 - In stdio mode the only identity check is the local operating-system user.
 - Unqualified table names resolve through `search_path`. `mcp_readonly` has no `CREATE` anywhere (tested), so it cannot plant objects, but another role that can create objects in a schema earlier in the path could.
 - `seed/init.sql` runs only on a fresh volume. After upgrading, run `docker compose down -v` once.

@@ -21,6 +21,8 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
 STATE_KEY = "pg_mcp_token_id"
+# the calling token's tools, so tools/list can show only those (http_app.py)
+TOOLS_STATE_KEY = "pg_mcp_token_tools"
 MAX_BODY_BYTES = 1_000_000
 
 
@@ -157,8 +159,10 @@ class BearerAuthMiddleware:
                 await _error(403, f"token {entry.token_id!r} may not call {', '.join(denied)}")(scope, receive, send)
                 return
 
-        # RETURN: pass the request on with the token ID for the audit record
-        scope.setdefault("state", {})[STATE_KEY] = entry.token_id
+        # RETURN: pass the request on with the token ID for the audit record and its tools for tools/list
+        state = scope.setdefault("state", {})
+        state[STATE_KEY] = entry.token_id
+        state[TOOLS_STATE_KEY] = entry.tools
         replayed = False
 
         async def replay():
