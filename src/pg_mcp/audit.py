@@ -191,7 +191,7 @@ def build_rate_limited_record(*, caller: str, client: str | None, rejected: int)
     """An HTTP request refused with 429 before any tool ran (rate limit, ratelimit.py).
 
     Same fields as a tool record, with no tool and no SQL. `rejected` is how many 429s
-    this record covers for the caller (at most one record per caller per minute).
+    this record covers for the caller (counts are batched, see ratelimit.py).
     `client` is the remote address, only for requests without a valid token.
     """
     record = build_record(tool=None, sql=None, param_count=0, rows=0, output_bytes=0,

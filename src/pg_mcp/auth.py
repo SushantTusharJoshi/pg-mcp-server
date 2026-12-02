@@ -138,28 +138,42 @@ class BearerAuthMiddleware:
         self.entries = entries
         self.limits = limits
 
+    def _write_counts(self, counts, per_token: bool) -> None:
+        """One rate_limited audit record per (key, 429s); keys are token IDs or client addresses."""
+        for key, rejected in counts:
+            caller, client = (key, None) if per_token else ("unauthenticated", key)
+            # nothing is withheld on a 429, so a failed write is logged and the 429 still goes out
+            try:
+                self.limits.audit(build_rate_limited_record(caller=caller, client=client, rejected=rejected))
+            except (OSError, ValueError) as exc:
+                log.error("audit write failed: %s", exc.__class__.__name__)
+
     async def _over_limit(self, scope, receive, send, entry: TokenEntry | None) -> bool:
         """Send 429 with Retry-After and return True when the token (or, without one, the client address) is over."""
         if entry is not None:
-            caller, client = entry.token_id, None
             decision = self.limits.per_token.check(entry.token_id)
         else:
-            caller, client = "unauthenticated", _client_address(scope)
-            decision = self.limits.per_client.check(client)
+            decision = self.limits.per_client.check(_client_address(scope))
+        self._write_counts(decision.flush, per_token=entry is not None)
         if not decision.retry_after:
             return False
-        if decision.record:
-            # nothing is withheld on a 429, so a failed write is logged and the 429 still goes out
-            try:
-                self.limits.audit(build_rate_limited_record(caller=caller, client=client, rejected=decision.record))
-            except (OSError, ValueError) as exc:
-                log.error("audit write failed: %s", exc.__class__.__name__)
         await _error(429, "rate limit exceeded, retry later", {"Retry-After": str(decision.retry_after)})(
             scope, receive, send
         )
         return True
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan" and self.limits is not None:
+            # at shutdown, write the 429 counts that were not written yet
+            async def receive_and_flush():
+                message = await receive()
+                if message["type"] == "lifespan.shutdown":
+                    self._write_counts(self.limits.per_token.drain(), per_token=True)
+                    self._write_counts(self.limits.per_client.drain(), per_token=False)
+                return message
+
+            await self.app(scope, receive_and_flush, send)
+            return
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return

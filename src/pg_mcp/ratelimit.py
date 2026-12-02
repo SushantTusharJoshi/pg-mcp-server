@@ -18,7 +18,10 @@ from dataclasses import dataclass, field
 # Upper bound on tracked keys; the least recently seen key is dropped first,
 # so a flood from many addresses cannot grow memory without bound
 MAX_KEYS = 10_000
-# At most one audit record per key in this many seconds; the record counts the 429s since the last one
+# 429s are written as counts: at most one audit record per key in this many seconds while it stays
+# over the limit. Counts not yet written are flushed on the key's next allowed request, by a sweep of
+# all keys at most once per interval, when a key is evicted, and at shutdown (drain), so none are lost
+# while the process runs.
 RECORD_INTERVAL_S = 60.0
 
 
@@ -33,10 +36,8 @@ class _Bucket:
 @dataclass(frozen=True)
 class Decision:
     retry_after: int  # 0 when allowed, else whole seconds until one request fits again (at least 1)
-    record: int  # when > 0, write one audit record covering this many 429s
-
-
-ALLOWED = Decision(0, 0)
+    # audit records to write now, whether or not this request is allowed: (key, 429s covered)
+    flush: tuple[tuple[str, int], ...] = ()
 
 
 class RateLimiter:
@@ -50,27 +51,52 @@ class RateLimiter:
         self._clock = clock
         self._max_keys = max_keys
         self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
+        self._swept = self._clock()
+
+    @staticmethod
+    def _take(key: str, bucket: _Bucket, now: float, out: list[tuple[str, int]]) -> None:
+        """Move the bucket's unwritten 429 count into `out`."""
+        if bucket.rejected:
+            out.append((key, bucket.rejected))
+            bucket.rejected, bucket.recorded = 0, now
 
     def check(self, key: str) -> Decision:
         """Take one request from the key's bucket. Runs without awaiting, so one event loop needs no lock."""
         now = self._clock()
+        flush: list[tuple[str, int]] = []
         bucket = self._buckets.pop(key, None) or _Bucket(tokens=float(self.per_minute), updated=now)
         bucket.tokens = min(float(self.per_minute), bucket.tokens + (now - bucket.updated) * self._rate)
         bucket.updated = now
         self._buckets[key] = bucket  # most recently seen goes last
         if len(self._buckets) > self._max_keys:
-            self._buckets.popitem(last=False)
+            old_key, old = self._buckets.popitem(last=False)
+            self._take(old_key, old, now, flush)
 
         if bucket.tokens >= 1:
             bucket.tokens -= 1
-            return ALLOWED
+            retry_after = 0
+            # back under the limit: write what was counted while it was over
+            self._take(key, bucket, now, flush)
+        else:
+            retry_after = max(1, math.ceil((1 - bucket.tokens) / self._rate))
+            bucket.rejected += 1
+            if now - bucket.recorded >= RECORD_INTERVAL_S:
+                self._take(key, bucket, now, flush)
 
-        retry_after = max(1, math.ceil((1 - bucket.tokens) / self._rate))
-        bucket.rejected += 1
-        record = 0
-        if now - bucket.recorded >= RECORD_INTERVAL_S:
-            record, bucket.rejected, bucket.recorded = bucket.rejected, 0, now
-        return Decision(retry_after, record)
+        # at most once per interval: write counts of keys that went quiet while over the limit
+        if now - self._swept >= RECORD_INTERVAL_S:
+            self._swept = now
+            for other, b in self._buckets.items():
+                if now - b.recorded >= RECORD_INTERVAL_S:
+                    self._take(other, b, now, flush)
+        return Decision(retry_after, tuple(flush))
+
+    def drain(self) -> list[tuple[str, int]]:
+        """Every unwritten 429 count (at shutdown)."""
+        now, out = self._clock(), []
+        for key, bucket in self._buckets.items():
+            self._take(key, bucket, now, out)
+        return out
 
     def __len__(self) -> int:
         return len(self._buckets)

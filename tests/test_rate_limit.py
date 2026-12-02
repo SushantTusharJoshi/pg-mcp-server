@@ -65,15 +65,58 @@ def test_tracked_keys_are_bounded():
 
 
 def test_audit_records_are_throttled_per_key():
-    """The first 429 is recorded at once; later ones are counted into at most one record per minute."""
+    """The first 429 is recorded at once; later ones are counted, not written, while the key stays over."""
     clock = Clock()
     limiter = ratelimit.RateLimiter(1, clock)
     limiter.check("k")
-    assert limiter.check("k").record == 1
-    assert [limiter.check("k").record for _ in range(5)] == [0] * 5
+    assert limiter.check("k").flush == (("k", 1),)
+    assert [limiter.check("k").flush for _ in range(5)] == [()] * 5
+    clock.now += ratelimit.RECORD_INTERVAL_S - 1
+    assert limiter.check("k").flush == ()  # still within the minute
+    clock.now += 1
+    allowed = limiter.check("k")  # refilled: allowed, and the 6 counted are written
+    assert (allowed.retry_after, allowed.flush) == (0, (("k", 6),))
+
+
+def test_next_allowed_request_flushes_the_count():
+    clock = Clock()
+    limiter = ratelimit.RateLimiter(1, clock)
+    limiter.check("k")
+    flushed = [limiter.check("k").flush for _ in range(10)]
+    clock.now += 60  # refilled
+    allowed = limiter.check("k")
+    assert allowed.retry_after == 0
+    total = sum(n for f in [*flushed, allowed.flush] for _, n in f)
+    assert total == 10
+
+
+def test_quiet_keys_are_flushed_by_the_sweep():
+    clock = Clock()
+    limiter = ratelimit.RateLimiter(1, clock)
+    limiter.check("quiet")
+    limiter.check("quiet")  # recorded at once
+    for _ in range(4):
+        limiter.check("quiet")  # counted
     clock.now += ratelimit.RECORD_INTERVAL_S
-    limiter.check("k")  # refilled: allowed
-    assert limiter.check("k").record == 6  # the 5 counted plus this one
+    assert ("quiet", 4) in limiter.check("other").flush  # another key's request runs the sweep
+    assert limiter.drain() == []
+
+
+def test_evicted_keys_are_flushed():
+    limiter = ratelimit.RateLimiter(1, Clock(), max_keys=1)
+    limiter.check("a")
+    limiter.check("a")
+    limiter.check("a")  # one written, one counted
+    assert limiter.check("b").flush == (("a", 1),)
+
+
+def test_drain_returns_every_unwritten_count():
+    limiter = ratelimit.RateLimiter(1, Clock())
+    for key in ("a", "b"):
+        for _ in range(4):
+            limiter.check(key)  # 1 allowed, 1 written, 2 counted
+    assert sorted(limiter.drain()) == [("a", 2), ("b", 2)]
+    assert limiter.drain() == []
 
 
 def test_per_minute_must_be_positive():
@@ -206,3 +249,34 @@ def test_default_limit_lets_normal_traffic_through(monkeypatch, rate_env):
     with TestClient(app, base_url="http://127.0.0.1:8000") as c:
         assert all(_post(c, A).status_code == 200 for _ in range(120))
         assert _post(c, A).status_code == 429
+
+
+def _total_rejected(path):
+    return sum(r["rejected"] for r in _records(path) if r["outcome"] == "rate_limited")
+
+
+def test_burst_429s_are_all_counted_in_the_audit(monkeypatch, rate_env, clock, _audit_to_tmp):
+    """500 unauthenticated requests in 30 s: every 429 ends up in some record's count."""
+    rate_env.setenv("PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN", "10")
+    app = http_app.build_app(server.mcp, TOKENS, clock=clock)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as c:
+        codes = []
+        for _ in range(500):
+            codes.append(_post(c, "wrong").status_code)
+            clock.now += 0.06
+        refused = codes.count(429)
+        assert refused > 400
+        assert _total_rejected(_audit_to_tmp) < refused  # throttled while over the limit
+        clock.now += 60
+        assert _post(c, "wrong").status_code == 401  # allowed again: the count is flushed
+        assert _total_rejected(_audit_to_tmp) == refused
+
+
+def test_unwritten_counts_are_flushed_at_shutdown(monkeypatch, rate_env, clock, _audit_to_tmp):
+    rate_env.setenv("PG_MCP_RATE_LIMIT_PER_MIN", "2")
+    app = http_app.build_app(server.mcp, TOKENS, clock=clock)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as c:
+        codes = [_post(c, B).status_code for _ in range(12)]
+        assert codes.count(429) == 10
+        assert _total_rejected(_audit_to_tmp) == 1
+    assert _total_rejected(_audit_to_tmp) == 10

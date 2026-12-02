@@ -45,6 +45,6 @@ flowchart TD
 ## Twists
 
 - "A token with access to `inspect_schema` only calls `tools/list`?" Allowed: listing is not calling, but the list shows only `inspect_schema` (`filter_tools_list_per_token` in `http_app.py` reads the token's tools from the request state the middleware set). Calls outside the list are still 403. Tests: `test_tools_list_needs_a_token_but_no_tool_right`, `test_tools_list_differs_per_token`, `test_unlisted_tools_are_still_refused`.
-- "Someone floods the endpoint or guesses tokens?" In-process token buckets (`ratelimit.py`): per token ID, and per client address for requests without a valid token, checked before 401 and 403. Over the limit: `429` with `Retry-After` and one audit record per caller per minute. Tests: `tests/test_rate_limit.py`.
+- "Someone floods the endpoint or guesses tokens?" In-process token buckets (`ratelimit.py`): per token ID, and per client address for requests without a valid token, checked before 401 and 403. Over the limit: `429` with `Retry-After` and audit records that count every `429` without writing one line per `429`. Tests: `tests/test_rate_limit.py`.
 - "Rotation?" Add a second entry with the new hash, move the client, remove the old entry, restart.
 - "Exposed beyond loopback?" Default bind is `127.0.0.1`; other binds need `PG_MCP_ALLOWED_HOSTS` and should sit behind TLS.
