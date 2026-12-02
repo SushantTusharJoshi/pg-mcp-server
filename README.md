@@ -245,14 +245,14 @@ PG_MCP_INTEGRATION=clinic PG_MCP_BOOKSTORE_TOOLS=0 PG_DATABASE=clinic PG_USER=cl
 
 ### Configuration
 
-Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp/http_app.py) and [audit.py](src/pg_mcp/audit.py). The connection defaults, libpq fallbacks and `PG_SSLMODE` are tested in [tests/test_config.py](tests/test_config.py), the byte cap default in [test_output.py `test_default_byte_cap`](tests/test_output.py), `PG_MCP_BOOKSTORE_TOOLS` in [tests/test_generic_mode.py](tests/test_generic_mode.py), the pool settings in [tests/test_config.py](tests/test_config.py) and the acquire timeout in [tests/test_concurrency.py](tests/test_concurrency.py) and [tests/integration/test_concurrency.py](tests/integration/test_concurrency.py).
+Defaults are read in [server.py](src/pg_mcp/server.py), [http_app.py](src/pg_mcp/http_app.py) and [audit.py](src/pg_mcp/audit.py). The connection defaults, libpq fallbacks and `PG_SSLMODE` are tested in [tests/test_config.py](tests/test_config.py), the byte cap default in [test_output.py `test_default_byte_cap`](tests/test_output.py), `PG_MCP_BOOKSTORE_TOOLS` in [tests/test_generic_mode.py](tests/test_generic_mode.py), the pool settings and `QUERY_ROW_LIMIT` in [tests/test_config.py](tests/test_config.py) and the acquire timeout in [tests/test_concurrency.py](tests/test_concurrency.py) and [tests/integration/test_concurrency.py](tests/integration/test_concurrency.py).
 
 | Variable | Default | Description |
 |---|---|---|
 | `PG_HOST`, `PG_PORT`, `PG_DATABASE`, `PG_USER`, `PG_PASSWORD` | `localhost`, `5432`, `bookstore`, `mcp_readonly`, `mcp_readonly` | Connection; the libpq names `PGHOST`, `PGPORT`, ... are used when these are unset |
 | `PG_MCP_BOOKSTORE_TOOLS` | `1` (on) | Register the bookstore demo tool `search_books`. Set `0` (also `false`, `no`, `off`) for any other database; `inspect_schema` and `query` are always registered. Any other value stops startup |
 | `PG_SSLMODE` | unset | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`; passed to asyncpg (`PGSSLROOTCERT` for the CA) |
-| `QUERY_ROW_LIMIT` | `100` | Max rows per `query` (hard cap 500) |
+| `QUERY_ROW_LIMIT` | `100` | Max rows per `query`; a whole number of at least 1, and values above 500 are capped at 500. Zero, a negative number or any other value stops startup (zero or below used to turn the cap off) |
 | `QUERY_MAX_BYTES` | `200000` | Max bytes per tool response, with a truncation notice (floor 1024) |
 | `STATEMENT_TIMEOUT_MS` | `5000` | Statement timeout for every tool (`query`, `inspect_schema`, `search_books`) |
 | `PG_MCP_POOL_MIN` | `1` | Connections the pool keeps open; whole number from 0 to 50, at most `PG_MCP_POOL_MAX`. Any other value stops startup |

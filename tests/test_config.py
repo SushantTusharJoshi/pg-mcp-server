@@ -133,3 +133,48 @@ def test_pool_acquire_timeout_rejected(pool_env, value):
 def test_module_pool_settings_match_the_test_env():
     """The constants get_pool() and the tools use are the parsed settings (CI sets none of them)."""
     assert (server.POOL_MIN_SIZE, server.POOL_MAX_SIZE, server.POOL_ACQUIRE_TIMEOUT_S) == server._pool_config()
+
+
+# -- QUERY_ROW_LIMIT: at least 1, capped at 500 ----------------------------------------------
+# Zero or a negative value used to turn the row cap off; now it stops startup.
+
+
+@pytest.fixture
+def row_env(monkeypatch):
+    monkeypatch.delenv("QUERY_ROW_LIMIT", raising=False)
+    return monkeypatch
+
+
+def test_row_limit_default(row_env):
+    assert server._row_limit() == 100
+
+
+@pytest.mark.parametrize(("value", "expected"), [("1", 1), ("250", 250), (" 42 ", 42), ("500", 500),
+                                                 ("501", 500), ("100000", 500), ("", 100), ("  ", 100)])
+def test_row_limit_accepted(row_env, value, expected):
+    row_env.setenv("QUERY_ROW_LIMIT", value)
+    assert server._row_limit() == expected
+
+
+@pytest.mark.parametrize("value", ["0", "00", "-1", "-100", "1.5", "ten", "+5", "1_0", "0x10"])
+def test_row_limit_below_one_or_malformed_is_rejected(row_env, value):
+    row_env.setenv("QUERY_ROW_LIMIT", value)
+    with pytest.raises(ValueError, match="QUERY_ROW_LIMIT must be a whole number of at least 1"):
+        server._row_limit()
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_server_refuses_to_start_with_a_row_limit_below_one(value):
+    """The setting is read at import, so the process never serves a call without a cap."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, QUERY_ROW_LIMIT=value)
+    proc = subprocess.run([sys.executable, "-c", "import pg_mcp.server"], env=env, capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "QUERY_ROW_LIMIT must be a whole number of at least 1" in proc.stderr
+
+
+def test_module_row_limit_matches_the_test_env():
+    assert server.ROW_LIMIT == server._row_limit()

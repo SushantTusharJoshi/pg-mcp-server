@@ -66,7 +66,26 @@ def _flag(name: str, default: bool) -> bool:
 # On by default so the bookstore quick start keeps all three tools; set 0 for any other database
 BOOKSTORE_TOOLS = _flag("PG_MCP_BOOKSTORE_TOOLS", True)
 
-ROW_LIMIT = min(int(os.getenv("QUERY_ROW_LIMIT", "100")), 500)
+ROW_LIMIT_MAX = 500
+
+
+def _row_limit() -> int:
+    """QUERY_ROW_LIMIT: a whole number of at least 1, capped at ROW_LIMIT_MAX; unset or empty means 100.
+
+    Zero or a negative number used to turn the cap off (the cursor loop never reached it),
+    so anything below 1 stops startup instead of being clamped: a typo should not silently
+    change what every query returns.
+    """
+    raw = (os.getenv("QUERY_ROW_LIMIT") or "").strip()
+    if not raw:
+        return 100
+    if not re.fullmatch(r"[0-9]+", raw) or int(raw) < 1:
+        raise ValueError(f"QUERY_ROW_LIMIT must be a whole number of at least 1 (values above {ROW_LIMIT_MAX} "
+                         f"are capped at {ROW_LIMIT_MAX})")
+    return min(int(raw), ROW_LIMIT_MAX)
+
+
+ROW_LIMIT = _row_limit()
 STATEMENT_TIMEOUT_MS = int(os.getenv("STATEMENT_TIMEOUT_MS", "5000"))
 # Byte cap on every tool response, including the untrusted-data fence
 MAX_BYTES = max(int(os.getenv("QUERY_MAX_BYTES", "200000")), 1024)
