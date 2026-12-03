@@ -83,7 +83,7 @@ def build_app(mcp: FastMCP, tokens_json: str | None = None, clock: Callable[[], 
         )
     filter_tools_list_per_token(mcp)
     mcp._session_manager = None  # a session manager runs once; build a fresh one per app
-    return BearerAuthMiddleware(mcp.streamable_http_app(), entries, limits)
+    return BearerAuthMiddleware(mcp.streamable_http_app(), entries, limits, AUDIT.write, frozenset(known))
 
 
 def run_http(mcp: FastMCP) -> None:

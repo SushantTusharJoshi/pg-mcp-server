@@ -18,12 +18,12 @@ flowchart TD
     B --> L{"over the rate limit? (token ID, or client address without a match)"}
     L -- yes --> R0["429 + Retry-After, audit rate_limited"]
     L -- no --> C{"match?"}
-    C -- no --> R1["401 + WWW-Authenticate: Bearer"]
+    C -- no --> R1["401 + WWW-Authenticate: Bearer, audit unauthorized"]
     C -- yes --> D[["read body up to 1 MB"]]
     D --> E{"clean JSON, no duplicate keys?"}
     E -- no --> R2["400"]
     E -- yes --> F{"every tools/call allowed for this token?"}
-    F -- no --> R3["403"]
+    F -- no --> R3["403, audit forbidden (registered names only)"]
     F -- yes --> G["replay body to the MCP app, token ID and tools in request state"]
     G --> H["tools/list answers with this token's tools only"]
 ```
@@ -32,6 +32,8 @@ flowchart TD
 
 - stdio only had the local operating-system user as identity. HTTP mode adds tokens with per-tool lists.
 - Duplicate JSON keys are refused, after noticing that `{"name":"inspect_schema","name":"query"}` could be read one way by the middleware and another by a different parser. Test: `tests/test_http_auth.py::test_duplicate_keys_are_400`.
+
+- A `401` or `403` left no audit record, only an access-log line, so the attempt an operator most needs to see was invisible. Now each one writes `outcome: "unauthorized"` (with the client address) or `"forbidden"` (with the refused tool names, unregistered ones as `?`), never the token or the body; the refusal is still sent if the write fails. Tests: `test_401_is_audited_without_the_token`, `test_403_is_audited_with_the_tool_never_the_token`, `test_403_record_never_holds_client_chosen_tool_names`.
 
 ## Interviewer questions
 

@@ -189,7 +189,7 @@ In generic mode (`PG_MCP_BOOKSTORE_TOOLS=0`) list only `query` and `inspect_sche
 
 Each point below has a test in [tests/test_http_auth.py](tests/test_http_auth.py):
 
-- Missing or wrong token: `401` (`test_missing_token_is_401`, `test_wrong_token_is_401`). A `tools/call` for a tool outside the token's list: `403` (`test_disallowed_tool_is_403`, `test_batch_with_a_disallowed_tool_is_403`).
+- Missing or wrong token: `401` (`test_missing_token_is_401`, `test_wrong_token_is_401`). A `tools/call` for a tool outside the token's list: `403` (`test_disallowed_tool_is_403`, `test_batch_with_a_disallowed_tool_is_403`). Each `401` and `403` writes an audit record, `outcome: "unauthorized"` or `"forbidden"`, without the token or the request body (`test_401_is_audited_without_the_token`, `test_403_is_audited_with_the_tool_never_the_token`).
 - Rate limit, in process memory: over `PG_MCP_RATE_LIMIT_PER_MIN` requests a minute for one token (default 120), or `PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN` for one client address without a valid token (default 10), the answer is `429` with `Retry-After` and an audit record `outcome: "rate_limited"`, checked before `401` and `403` ([ratelimit.py](src/pg_mcp/ratelimit.py), tests in [tests/test_rate_limit.py](tests/test_rate_limit.py)). Each server process keeps its own count, and behind a proxy all clients without a token share the proxy's address: `X-Forwarded-For` is ignored (uvicorn runs with `proxy_headers=False`, test: [tests/test_proxy_headers.py](tests/test_proxy_headers.py)).
 - `tools/list` shows each token only the tools it may call (`test_tools_list_differs_per_token`); the list is a convenience, the `403` above is the check (`test_unlisted_tools_are_still_refused`).
 - Tokens are compared in constant time (`test_compare_is_constant_time_and_checks_every_entry`), never logged (`test_tokens_never_logged`), never echoed in errors (`test_error_responses_do_not_echo_the_token`); the token ID is recorded as the audit caller (`test_allowed_tool_runs_and_audit_names_the_token`).
@@ -198,7 +198,7 @@ Each point below has a test in [tests/test_http_auth.py](tests/test_http_auth.py
 
 ## Audit log
 
-Every tool call appends one JSON line to `PG_MCP_AUDIT_LOG` (default `./pg-mcp-audit.jsonl`, created `0600`), refusals, errors and cancelled calls included ([audit.py](src/pg_mcp/audit.py); `test_every_tool_writes_a_record`, `test_refusal_is_recorded`, `test_audit_file_is_private` in [tests/test_audit.py](tests/test_audit.py)). An example record (illustrative values):
+Every tool call appends one JSON line to `PG_MCP_AUDIT_LOG` (default `./pg-mcp-audit.jsonl`, created `0600`), refusals, errors and cancelled calls included, and so are HTTP `429`, `401` and `403` refusals ([audit.py](src/pg_mcp/audit.py); `test_every_tool_writes_a_record`, `test_refusal_is_recorded`, `test_audit_file_is_private` in [tests/test_audit.py](tests/test_audit.py)). An example record (illustrative values):
 
 ```json
 {"ts":"2026-11-27T15:04:12.381+00:00","tool":"query","caller":"stdio","outcome":"ok","sql":"SELECT title FROM books WHERE isbn = ? AND title ILIKE $1","sql_sha256":"5b0c...e1","sql_unparsed":false,"param_count":1,"rows":1,"output_bytes":243,"duration_ms":3.71}

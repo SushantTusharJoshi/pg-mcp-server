@@ -16,12 +16,13 @@ import hashlib
 import hmac
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from pg_mcp.audit import build_rate_limited_record
+from pg_mcp.audit import UNKNOWN_TOOL, build_http_refused_record, build_rate_limited_record
 from pg_mcp.ratelimit import RateLimits
 
 log = logging.getLogger("pg_mcp")
@@ -131,12 +132,30 @@ def _client_address(scope) -> str:
 # Catch it:     "How do you check an API token without leaking it through timing or logs?"
 # Card:         docs/cards/auth-check.md
 class BearerAuthMiddleware:
-    """429 over the rate limit, 401 without a valid token, 403 for a tool the token may not call."""
+    """429 over the rate limit, 401 without a valid token, 403 for a tool the token may not call.
 
-    def __init__(self, app, entries: list[TokenEntry], limits: RateLimits | None = None):
+    Each 429, 401 and 403 writes an audit record (`audit`, normally AuditLog.write); the token never.
+    """
+
+    def __init__(self, app, entries: list[TokenEntry], limits: RateLimits | None = None,
+                 audit: Callable[[dict], None] | None = None, known_tools: frozenset[str] = frozenset()):
         self.app = app
         self.entries = entries
         self.limits = limits
+        self.audit = audit
+        # registered tool names: a 403 record names only these, other names become UNKNOWN_TOOL
+        self.known_tools = known_tools
+
+    def _write_refused(self, outcome: str, caller: str, client: str | None = None,
+                       denied: list[str] | None = None) -> None:
+        """The audit record of a 401 or 403. Nothing is withheld on a refusal, so a failed write
+        is logged and the refusal still goes out, as for a 429."""
+        if self.audit is None:
+            return
+        try:
+            self.audit(build_http_refused_record(outcome=outcome, caller=caller, client=client, denied=denied))
+        except (OSError, ValueError) as exc:
+            log.error("audit write failed: %s", exc.__class__.__name__)
 
     def _write_counts(self, counts, per_token: bool) -> None:
         """One rate_limited audit record per (key, 429s); keys are token IDs or client addresses."""
@@ -186,6 +205,8 @@ class BearerAuthMiddleware:
             return
         # DECISION: no match -> 401, and the token is never logged or echoed
         if entry is None:
+            # the body is not read before authentication, so the record cannot name a tool
+            self._write_refused("unauthorized", "unauthenticated", client=_client_address(scope))
             await _error(401, "missing or invalid bearer token")(scope, receive, send)
             return
 
@@ -209,6 +230,8 @@ class BearerAuthMiddleware:
             # DECISION: any tools/call outside the token's list -> 403
             denied = sorted({t for t in tools if t not in entry.tools})
             if denied:
+                names = sorted({t if t in self.known_tools else UNKNOWN_TOOL for t in denied})
+                self._write_refused("forbidden", entry.token_id, denied=names)
                 await _error(403, f"token {entry.token_id!r} may not call {', '.join(denied)}")(scope, receive, send)
                 return
 
