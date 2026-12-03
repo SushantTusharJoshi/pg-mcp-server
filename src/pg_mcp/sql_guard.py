@@ -80,7 +80,7 @@ def _function_name(node: exp.Func) -> str:
     return node.sql_name().lower()
 
 
-def _is_read(root: exp.Expression) -> bool:
+def _is_read(root: exp.Expr) -> bool:
     while isinstance(root, (exp.Subquery, exp.Paren)):
         root = root.this
     return isinstance(root, (exp.Select, exp.SetOperation))

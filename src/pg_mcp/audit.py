@@ -24,10 +24,12 @@ import re
 import sys
 import threading
 import time
+import types
 from datetime import datetime, timezone
 
 from pg_mcp.sql_guard import redact_sql
 
+fcntl: types.ModuleType | None
 try:
     import fcntl
 except ImportError:  # not Unix: no cross-process lock, one writer per file

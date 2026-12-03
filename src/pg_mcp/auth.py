@@ -159,20 +159,26 @@ class BearerAuthMiddleware:
 
     def _write_counts(self, counts, per_token: bool) -> None:
         """One rate_limited audit record per (key, 429s); keys are token IDs or client addresses."""
+        limits = self.limits
+        if limits is None:  # only called with limits set
+            return
         for key, rejected in counts:
             caller, client = (key, None) if per_token else ("unauthenticated", key)
             # nothing is withheld on a 429, so a failed write is logged and the 429 still goes out
             try:
-                self.limits.audit(build_rate_limited_record(caller=caller, client=client, rejected=rejected))
+                limits.audit(build_rate_limited_record(caller=caller, client=client, rejected=rejected))
             except (OSError, ValueError) as exc:
                 log.error("audit write failed: %s", exc.__class__.__name__)
 
     async def _over_limit(self, scope, receive, send, entry: TokenEntry | None) -> bool:
         """Send 429 with Retry-After and return True when the token (or, without one, the client address) is over."""
+        limits = self.limits
+        if limits is None:  # only called with limits set
+            return False
         if entry is not None:
-            decision = self.limits.per_token.check(entry.token_id)
+            decision = limits.per_token.check(entry.token_id)
         else:
-            decision = self.limits.per_client.check(_client_address(scope))
+            decision = limits.per_client.check(_client_address(scope))
         self._write_counts(decision.flush, per_token=entry is not None)
         if not decision.retry_after:
             return False

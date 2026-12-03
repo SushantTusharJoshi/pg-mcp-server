@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from typing import cast
 
 from mcp import types
 from mcp.server.fastmcp import FastMCP
@@ -43,7 +44,7 @@ def _caller_tools(mcp: FastMCP) -> frozenset[str] | None:
     if request is None:
         return None
     # the middleware sets this on every request it lets through; without it, show nothing
-    return (request.scope.get("state") or {}).get(TOOLS_STATE_KEY, frozenset())
+    return cast("frozenset[str]", (request.scope.get("state") or {}).get(TOOLS_STATE_KEY, frozenset()))
 
 
 def filter_tools_list_per_token(mcp: FastMCP) -> None:

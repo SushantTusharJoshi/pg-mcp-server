@@ -48,6 +48,7 @@ flowchart TB
   subgraph ci["CI: .github/workflows/ci.yml, every push to main and pull request"]
     direction TB
     lint["lint: ruff check src/ tests/"]
+    typecheck["typecheck: mypy src/<br/>settings in pyproject.toml [tool.mypy]"]
     unit["test: pytest -m 'not integration'<br/>tests/test_sql_guard.py, test_server.py, test_output.py,<br/>test_audit.py, test_http_auth.py, test_query_cap.py, test_config.py,<br/>test_generic_mode.py, test_inspect_schema.py, test_concurrency.py"]
     svc[("postgres:16 service container")]
     seed["scripts/run_integration.sh:<br/>psql -f seed/init.sql"]
