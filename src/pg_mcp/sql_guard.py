@@ -9,6 +9,7 @@ agent a clear reason.
 from __future__ import annotations
 
 import logging
+import re
 
 import sqlglot
 from sqlglot import exp
@@ -109,6 +110,78 @@ def check_sql(sql: str) -> str | None:
                 return f"function {name}() is not allowed"
 
     return None
+
+
+# -- string literals the keyword blocklist may skip -------------------------
+
+# A plain '...' string with no backslash, and a $tag$...$tag$ string: Postgres and sqlglot agree on where
+# these end whatever standard_conforming_strings is. E'', U&'', N'' and anything with a backslash are kept.
+_PLAIN_STRING = re.compile(r"'(?:[^'\\]|'')*'")
+_DOLLAR_STRING = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*|)\$(.*)\$\1\$", re.DOTALL)
+# a quote or $ glued to one of these may belong to an identifier or a prefix (E'', U&'', x$a$)
+_GLUED = re.compile(r"[\w$&]")
+
+
+def _inside_unknown_function(node: exp.Expression) -> bool:
+    """True when the node is an argument of a function sqlglot does not model (exp.Anonymous), at any depth.
+
+    Every function that runs a text argument as SQL is one of these (query_to_xml, ts_stat, dblink_exec,
+    crosstab, ...), so a keyword in such a string stays visible to the blocklist.
+    """
+    parent = node.parent
+    while parent is not None:
+        if isinstance(parent, exp.Anonymous):
+            return True
+        parent = parent.parent
+    return False
+
+
+def _literal_span(sql: str, node: exp.Expression) -> tuple[int, int] | None:
+    """(start, end) of a string literal the blocklist may skip, or None when there is any doubt."""
+    start, end = node.meta.get("start"), node.meta.get("end")
+    if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start <= end < len(sql):
+        return None
+    raw = sql[start:end + 1]
+    if isinstance(node, exp.RawString):
+        match = _DOLLAR_STRING.fullmatch(raw)
+        # the body must not hold the closing delimiter (the match would then span two strings)
+        if match is None or f"${match.group(1)}$" in match.group(2):
+            return None
+    elif _PLAIN_STRING.fullmatch(raw) is None:
+        return None
+    if start > 0 and _GLUED.match(sql[start - 1]):
+        return None
+    return start, end
+
+
+def blank_string_literals(sql: str) -> str:
+    """The SQL with string literals replaced by spaces, for the keyword blocklist only.
+
+    A literal is blanked only when there is no doubt it is data: the SQL parses as exactly one
+    statement and holds no backslash, the literal is a plain '...' or $tag$...$tag$ string, and it is
+    not an argument of a function sqlglot does not model (such functions may run their text as SQL).
+    Anything else, comments and quoted identifiers included, is returned unchanged, so the blocklist
+    refuses at least what it refused before for every SQL that is not one plain read.
+    """
+    if "\\" in sql:
+        return sql
+    try:
+        statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
+    except (ParseError, TokenError):
+        return sql
+    if len(statements) != 1:
+        return sql
+
+    out = list(sql)
+    for node in statements[0].walk():
+        if not (isinstance(node, exp.RawString) or (isinstance(node, exp.Literal) and node.is_string)):
+            continue
+        if _inside_unknown_function(node):
+            continue
+        span = _literal_span(sql, node)
+        if span is not None:
+            out[span[0]:span[1] + 1] = " " * (span[1] - span[0] + 1)
+    return "".join(out)
 
 
 # -- redaction for the audit log ---------------------------------------------

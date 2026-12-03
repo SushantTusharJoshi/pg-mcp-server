@@ -1,0 +1,85 @@
+"""The keyword blocklist skips string literals that are certainly data, and nothing else.
+
+A read such as WHERE title ILIKE '%update%' used to be refused as DDL/DML. Every case the tool
+refused before and that is not one plain read must still be refused before the database.
+"""
+
+import asyncio
+
+import pytest
+
+from pg_mcp import server
+from pg_mcp.sql_guard import blank_string_literals
+from tests import fakes
+from tests.keyword_literal_cases import ALLOWED, STILL_REFUSED
+from tests.sql_corpus import REFUSED
+
+
+@pytest.fixture
+def db(monkeypatch):
+    return fakes.install(monkeypatch, server, fakes.Conn(rows=[{"w": "x"}]))
+
+
+@pytest.fixture
+def no_db(monkeypatch):
+    async def refuse_pool():
+        raise AssertionError("reached the database")
+
+    monkeypatch.setattr(server, "get_pool", refuse_pool)
+
+
+def _keyword_hit(sql):
+    return server.BLOCKED_KEYWORDS.search(sql) is not None
+
+
+@pytest.mark.parametrize("name", sorted(ALLOWED))
+def test_keyword_inside_a_literal_is_not_refused(name, db):
+    sql = ALLOWED[name]
+    assert _keyword_hit(sql), "case must contain a blocked keyword"
+    out = asyncio.run(server.query(sql))
+    assert not out.startswith("Error:"), out
+    assert db.calls == [(sql, ())]  # the agent's SQL reached the database unchanged
+
+
+@pytest.mark.parametrize("name", sorted(STILL_REFUSED))
+def test_keyword_outside_a_certain_literal_is_refused(name, no_db):
+    out = asyncio.run(server.query(STILL_REFUSED[name]))
+    assert out.startswith("Error:"), out
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED))
+def test_every_corpus_case_is_still_refused(name, no_db):
+    out = asyncio.run(server.query(REFUSED[name]))
+    assert out.startswith("Error:"), out
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED))
+def test_corpus_keywords_stay_visible_to_the_blocklist(name):
+    """Blanking never hides a keyword the blocklist saw in a corpus case."""
+    sql = REFUSED[name]
+    assert _keyword_hit(blank_string_literals(sql)) == _keyword_hit(sql)
+
+
+def test_blanking_keeps_length_and_everything_outside_literals():
+    sql = "SELECT title /* note */ FROM books WHERE title ILIKE '%update%' AND isbn = $$x$$"
+    out = blank_string_literals(sql)
+    assert len(out) == len(sql)
+    assert out == "SELECT title /* note */ FROM books WHERE title ILIKE " + " " * 10 + " AND isbn = " + " " * 5
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 'update'; SELECT 'delete'",  # more than one statement
+        "SELECT 'update' FROM",  # does not parse
+        "SELECT 'unterminated update",  # does not tokenize
+        "SELECT 'x\\y', 'update'",  # a backslash anywhere
+    ],
+)
+def test_nothing_is_blanked_when_in_doubt(sql):
+    assert blank_string_literals(sql) == sql
+
+
+def test_refusal_message_is_unchanged(no_db):
+    out = asyncio.run(server.query("SELECT 1 -- update"))
+    assert out == "Error: only SELECT queries are allowed. DDL/DML statements are blocked."

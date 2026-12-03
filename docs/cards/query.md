@@ -14,7 +14,7 @@ The agent writes the SQL, so no string check can be the boundary. Put the bounda
 
 ```mermaid
 flowchart TD
-    A["agent sends sql + params"] --> B{"write keyword?"}
+    A["agent sends sql + params"] --> B{"write keyword outside string literals?"}
     B -- yes --> R1["refuse (isError true), audit 'refused'"]
     B -- no --> C{"sqlglot: exactly one SELECT, no writes, no side-effect functions?"}
     C -- no --> R2["refuse with reason (isError true), audit 'refused'"]
@@ -30,6 +30,7 @@ flowchart TD
 - Nov 4 audit: the cap was `SELECT * FROM (agent sql) LIMIT n`, so a trailing `--` commented the LIMIT out. Now rows are read from a cursor and reading stops at the cap. Test: `tests/test_query_cap.py`.
 - Added the sqlglot layer: one statement only, data-modifying CTEs refused. Test: `tests/test_sql_guard.py`.
 - Added a byte cap because 100 very wide rows can still be megabytes. Test: `tests/test_output.py::test_query_stops_reading_at_the_byte_cap`.
+- The keyword blocklist matched inside string literals, so `WHERE title ILIKE '%update%'` was refused as DDL/DML (the same search with `$1` worked). Now it scans the SQL with literals blanked (`blank_string_literals`), but only literals that are certainly data: one parsed statement, no backslash anywhere (Postgres and sqlglot could disagree on where a string ends), a plain `'...'` or `$tag$...$tag$` string, not an argument of a function sqlglot does not model (`ts_stat('DELETE ...')` runs its text as SQL and is not on the function denylist). The parser still checks the statement type. Every corpus case and every string in the tests that was refused before is still refused. Tests: `tests/test_keyword_literals.py`, `tests/integration/test_keyword_literals.py`.
 - A refusal came back as an ordinary result (`isError: false`) whose text started with `Error:`, while a database error had `isError: true`, so an agent branching on `isError` took a refused write for a success. Now `_Call.refuse` returns a `Refusal` and the registered tool (`_mcp_tool`) turns it into an MCP error result with the same text (raising `ToolError` would have put FastMCP's `Error executing tool ...` in front). Python callers of `query()` still get the text. Tests: `tests/test_error_results.py`, `test_refusal_is_an_error_result_over_stdio`.
 
 ## Interviewer questions
