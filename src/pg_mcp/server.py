@@ -18,7 +18,7 @@ from mcp.types import CallToolResult, TextContent
 
 from pg_mcp.audit import AuditLog, build_record, startup_check
 from pg_mcp.output import truncate_utf8, untrusted_block
-from pg_mcp.sql_guard import blank_string_literals, check_sql
+from pg_mcp.sql_guard import check_sql
 
 log = logging.getLogger("pg_mcp")
 
@@ -414,17 +414,14 @@ async def query(
 
     Args:
         sql: A SELECT query. Must not contain INSERT, UPDATE, DELETE,
-             DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, COPY, or EXECUTE
-             outside a '...' or $$...$$ string literal.
+             DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, COPY, or EXECUTE.
              Use $1, $2, ... for parameter placeholders.
         params: Optional list of parameter values matching the $N placeholders.
     """
     call = _Call("query", sql, len(params or []), ctx)
 
-    # DECISION: a write keyword outside string literals -> refuse before touching the database.
-    # Only literals that are certainly data are skipped (blank_string_literals); the parser below
-    # checks the statement type whatever the literals hold
-    if BLOCKED_KEYWORDS.search(blank_string_literals(sql)):
+    # DECISION: a write keyword anywhere -> refuse before touching the database
+    if BLOCKED_KEYWORDS.search(sql):
         return call.refuse("Error: only SELECT queries are allowed. DDL/DML statements are blocked.")
 
     # DECISION: the parser must see exactly one SELECT with no writes inside

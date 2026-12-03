@@ -6,7 +6,7 @@ requires-python = ">=3.10"
 dependencies = [
     "mcp[cli]>=1.30.0,<2",
     "asyncpg>=0.30.0",
-    # exact: the keyword blocklist relies on this tokenizer (sql_guard.SQLGLOT_REVIEWED_VERSION)
+    # exact: the parser checks and audit redaction were reviewed against it (sql_guard.SQLGLOT_REVIEWED_VERSION)
     "sqlglot==30.37.0",
 ]
 

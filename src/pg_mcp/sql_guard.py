@@ -9,7 +9,6 @@ agent a clear reason.
 from __future__ import annotations
 
 import logging
-import re
 
 import sqlglot
 from sqlglot import exp
@@ -66,6 +65,10 @@ _FORBIDDEN_FUNCTIONS = frozenset(
         "ts_stat",
         "ts_rewrite",
         "crosstab",
+        "crosstab2",
+        "crosstab3",
+        "crosstab4",
+        "connectby",
     }
 )
 _FORBIDDEN_FUNCTION_PREFIXES = (
@@ -116,75 +119,9 @@ def check_sql(sql: str) -> str | None:
     return None
 
 
-# -- string literals the keyword blocklist may skip -------------------------
-
-# The sqlglot release the blanking below was reviewed against: its tokenizer must read string boundaries
-# the way Postgres does, so pyproject.toml pins exactly this version (test_sqlglot_is_the_reviewed_version).
+# The sqlglot release the parser checks and the audit redaction were reviewed against; pyproject.toml pins
+# exactly this version (test_sqlglot_is_the_reviewed_version), so an upgrade is a reviewed change.
 SQLGLOT_REVIEWED_VERSION = "30.37.0"
-
-# A plain '...' string with no backslash, and a $tag$...$tag$ string: Postgres and sqlglot agree on where
-# these end whatever standard_conforming_strings is. E'', U&'', N'' and anything with a backslash are kept.
-_PLAIN_STRING = re.compile(r"'(?:[^'\\]|'')*'")
-_DOLLAR_STRING = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*|)\$(.*)\$\1\$", re.DOTALL)
-# the only characters a literal may follow: ASCII that is not a letter, digit, _, $ or &. Anything else
-# may join the literal to an identifier or a prefix in Postgres (E'', U&'', x$a$)
-_NOT_GLUED = frozenset(chr(c) for c in range(128)) - frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_$&")
-# U&"..." identifiers and UESCAPE can spell characters sqlglot does not see, so they turn blanking off
-_UNICODE_ESCAPES = re.compile(r"U&|UESCAPE", re.IGNORECASE)
-# printable ASCII plus tab, newline and carriage return; any other character turns blanking off
-_PLAIN_TEXT = re.compile(r"[\x20-\x7e\t\n\r]*")
-
-
-def _literal_span(sql: str, node: exp.Expression) -> tuple[int, int] | None:
-    """(start, end) of a string literal the blocklist may skip, or None when there is any doubt."""
-    start, end = node.meta.get("start"), node.meta.get("end")
-    if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start <= end < len(sql):
-        return None
-    raw = sql[start:end + 1]
-    if isinstance(node, exp.RawString):
-        match = _DOLLAR_STRING.fullmatch(raw)
-        # the body must not hold the closing delimiter (the match would then span two strings)
-        if match is None or f"${match.group(1)}$" in match.group(2):
-            return None
-    elif _PLAIN_STRING.fullmatch(raw) is None:
-        return None
-    if start > 0 and sql[start - 1] not in _NOT_GLUED:
-        return None
-    return start, end
-
-
-def blank_string_literals(sql: str) -> str:
-    """The SQL with string literals replaced by spaces, for the keyword blocklist only.
-
-    Blanking happens only when there is no doubt: the SQL is printable ASCII, tab, newline and carriage
-    return only (Postgres reads some non-ASCII characters as identifier characters where sqlglot sees whitespace), holds no backslash, no U& and no
-    UESCAPE, parses as exactly one statement, and calls no function sqlglot does not model anywhere
-    (such a function may run text as SQL, and a literal can reach it through a CTE or subquery). Then
-    each plain '...' or $tag$...$tag$ literal that follows an ASCII separator is blanked. Otherwise the
-    SQL is returned unchanged, comments and quoted identifiers always stay, so the blocklist refuses at
-    least what it refused before whenever there is doubt.
-    """
-    if not _PLAIN_TEXT.fullmatch(sql) or "\\" in sql or _UNICODE_ESCAPES.search(sql):
-        return sql
-    try:
-        statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
-    except Exception:  # any parser failure (RecursionError on deep nesting too): scan the text as it is
-        return sql
-    if len(statements) != 1:
-        return sql
-    root = statements[0]
-    if any(isinstance(node, exp.Anonymous) for node in root.walk()):
-        return sql
-
-    out = list(sql)
-    for node in root.walk():
-        if not (isinstance(node, exp.RawString) or (isinstance(node, exp.Literal) and node.is_string)):
-            continue
-        span = _literal_span(sql, node)
-        if span is not None:
-            out[span[0]:span[1] + 1] = " " * (span[1] - span[0] + 1)
-    return "".join(out)
 
 
 # -- redaction for the audit log ---------------------------------------------

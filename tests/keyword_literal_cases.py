@@ -1,11 +1,16 @@
-"""Cases for the keyword blocklist and string literals, shared by the unit and integration tests.
+"""Keyword blocklist regression cases, shared by the unit and integration tests.
 
-ALLOWED: plain reads whose only blocked keyword sits inside a string literal; they used to be refused.
-STILL_REFUSED: a keyword outside a literal, or inside text the blocklist cannot be sure is data;
-each one must still be refused before the database.
+The blocklist matches the raw SQL text, string literals included, as on main. An attempt to skip
+literals with sqlglot (night 2, item 3) was dropped for safety: sqlglot's tokenizer reads some SQL
+differently from Postgres, and two independent reviews each found SQL that hid a real DELETE from
+both Python layers. These cases keep that from coming back.
+
+REFUSED_BY_DESIGN: plain reads whose only blocked keyword sits inside a string literal. They are
+refused on purpose (fail closed); bind the text as a parameter instead ($1 = '%update%').
+STILL_REFUSED: writes and the review payloads; each must be refused before the database.
 """
 
-ALLOWED = {
+REFUSED_BY_DESIGN = {
     "ilike_update": "SELECT title FROM books WHERE title ILIKE '%update%'",
     "literal_alias": "SELECT 'DROP TABLE books' AS note",
     "escaped_quote": "SELECT 'it''s an update' AS s",
@@ -86,4 +91,10 @@ for _cc in ("\x0b", "\x0c", "\x1c", "\x00"):
     STILL_REFUSED[f"control_char_glue_{ord(_cc):02x}"] = (
         f"SELECT 1 AS x{_cc}$a$ FROM books; DELETE FROM books; SELECT 1 AS x{_cc}$a$"
     )
+# review 2: sqlglot 30.37.0 reads `#--` as `#-` then `-`, and `/*` after the root operators |/ and ||/
+# as part of the operator, so a "string" it sees spans what Postgres runs as code
+STILL_REFUSED["hash_minus_comment"] = "SELECT 2 #--'\n3; DELETE FROM books; SELECT 1 --'"
+STILL_REFUSED["square_root_comment"] = "SELECT |/*'*/ 4; DELETE FROM books; SELECT 1 --'"
+STILL_REFUSED["cube_root_comment"] = "SELECT ||/*'*/ 8; DELETE FROM books; SELECT 1 --'"
+STILL_REFUSED["square_root_comment_newline"] = "SELECT |/*'\n*/ 4; DELETE FROM books; SELECT 1 --'"
 STILL_REFUSED["uescape_alone"] = "SELECT U&\"a\" UESCAPE '!' FROM (SELECT 'update' AS a) t"
