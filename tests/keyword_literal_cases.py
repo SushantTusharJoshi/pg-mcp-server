@@ -23,7 +23,6 @@ ALLOWED = {
     "regex_literal": "SELECT count(*) FROM books WHERE title ~ 'update|delete'",
     "cast_literals": "SELECT 'update'::text AS a, CAST('delete' AS text) AS b",
     "modelled_function": "SELECT lower('UPDATE') AS w",
-    "non_ascii_before": "SELECT 'é' AS a, 'truncate' AS b",
 }
 
 STILL_REFUSED = {
@@ -61,4 +60,30 @@ STILL_REFUSED = {
     "dblink_exec": "SELECT dblink_exec('dbname=bookstore', 'DELETE FROM books')",
     "nested_in_unknown_function": "SELECT ts_rewrite('a'::tsquery, (SELECT 'DELETE FROM books'))",
     "privilege_check": "SELECT has_function_privilege('mcp_readonly', 'pg_notify(text, text)', 'EXECUTE')",
+    # literal text routed to a function that runs it as SQL, through a CTE, VALUES or a subquery
+    "cte_into_ts_stat": "WITH q AS (SELECT 'DELETE FROM books RETURNING title' AS s) SELECT * FROM q, ts_stat(q.s)",
+    "values_into_ts_stat": "SELECT * FROM (VALUES ('DELETE FROM books RETURNING title')) v(s), ts_stat(v.s)",
+    "subquery_into_crosstab": "SELECT * FROM crosstab((SELECT 'DELETE FROM books RETURNING 1'))",
+    "cte_into_ts_rewrite": ("WITH q AS (SELECT 'DELETE FROM books RETURNING 1' AS s) "
+                            "SELECT ts_rewrite('a'::tsquery, q.s) FROM q"),
+    # any non-ASCII character turns blanking off: Postgres may read it as part of an identifier
+    "non_ascii_before": "SELECT '\u00e9' AS a, 'truncate' AS b",
 }
+
+# The review payload: Postgres reads U+00A0 (and similar) as an identifier character, so `<cp>$a$` is part of
+# a name and the "dollar string" sqlglot saw is code: three statements, the second a DELETE. One per code point.
+UNICODE_GLUE_CODE_POINTS = ["\u00a0", "\u3000", "\u2028", "\u0085", "\u2029", "\u1680", "\u202f", "\ufeff"]
+for _cp in UNICODE_GLUE_CODE_POINTS:
+    _name = f"unicode_glue_{ord(_cp):04x}"
+    STILL_REFUSED[_name] = (
+        f"WITH t(U&\"!00a0!0024a!0024\" UESCAPE '!') AS (SELECT 1) SELECT {_cp}$a$ FROM t; "
+        f"DELETE FROM books; SELECT 1 AS {_cp}$a$"
+    )
+    # the same glue without the U& / UESCAPE trigger
+    STILL_REFUSED[_name + "_plain"] = f"SELECT 1 AS x{_cp}$a$ FROM books; DELETE FROM books; SELECT 1 AS x{_cp}$a$"
+    STILL_REFUSED[_name + "_quote"] = f"SELECT 1 AS x{_cp}'update' FROM books"
+for _cc in ("\x0b", "\x0c", "\x1c", "\x00"):
+    STILL_REFUSED[f"control_char_glue_{ord(_cc):02x}"] = (
+        f"SELECT 1 AS x{_cc}$a$ FROM books; DELETE FROM books; SELECT 1 AS x{_cc}$a$"
+    )
+STILL_REFUSED["uescape_alone"] = "SELECT U&\"a\" UESCAPE '!' FROM (SELECT 'update' AS a) t"

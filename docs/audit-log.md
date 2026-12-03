@@ -5,7 +5,7 @@ Every tool call (`inspect_schema`, `query`, `search_books`) appends one JSON obj
 - Path: `PG_MCP_AUDIT_LOG`, default `pg-mcp-audit.jsonl` in the server's working directory.
 - The file is created with mode `0600` and only ever appended to; rotated copies keep that mode.
 - Rotated by size and, with a key, signed as a chain: see [Rotation and signing](#rotation-and-signing).
-- If a record cannot be written, the tool returns `Error: the audit record could not be written, so the result is withheld.` instead of the result. A call that already failed still raises its error.
+- If a record cannot be written, the tool returns `Error: the audit record could not be written, so the result is withheld.` instead of the result, as an MCP error result (`isError: true`). A call that already failed still raises its error.
 
 Code: [`src/pg_mcp/audit.py`](../src/pg_mcp/audit.py) (record and writer), `redact_sql` in [`src/pg_mcp/sql_guard.py`](../src/pg_mcp/sql_guard.py). Tests: [`tests/test_audit.py`](../tests/test_audit.py).
 

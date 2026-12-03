@@ -51,3 +51,23 @@ def test_still_refused_before_postgres(name, db_state, monkeypatch):
     out = asyncio.run(server.query(STILL_REFUSED[name]))
     assert out.startswith("Error:"), out
     assert db_state() == before
+
+
+def test_review_payload_is_several_statements_to_postgres():
+    """Postgres itself reads the review payload as more than one statement (the DELETE is code, not a
+    string), checked by preparing it, which never runs it; the tool refuses it before the database."""
+    import asyncpg
+
+    from tests.integration.conftest import _readonly_conn
+    from tests.keyword_literal_cases import UNICODE_GLUE_CODE_POINTS
+
+    async def prepare(sql):
+        conn = await _readonly_conn()
+        try:
+            await conn.prepare(sql)
+        finally:
+            await conn.close()
+
+    payload = STILL_REFUSED[f"unicode_glue_{ord(UNICODE_GLUE_CODE_POINTS[0]):04x}"]
+    with pytest.raises(asyncpg.PostgresSyntaxError, match="multiple commands"):
+        asyncio.run(prepare(payload))

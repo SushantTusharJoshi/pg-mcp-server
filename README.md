@@ -121,7 +121,7 @@ Agent calls: query(sql="SELECT query_to_xml('select 1', true, true, '')")
 
 (Columns are tab-separated in the real output.)
 
-A refusal and a database error both come back as MCP error results (`isError: true`), text starting with `Error:`, so an agent can branch on `isError` ([server.py `Refusal`, `_mcp_tool`](src/pg_mcp/server.py); [tests/test_error_results.py](tests/test_error_results.py), [test_generic_clinic.py `test_refusal_is_an_error_result_over_stdio`](tests/integration/test_generic_clinic.py)). Until Dec 2026 a refusal came back with `isError: false`; a client that read only the text sees no change.
+A refusal, a result withheld because its audit record could not be written, and a database error all come back as MCP error results (`isError: true`), text starting with `Error:`, so an agent can branch on `isError` ([server.py `Refusal`, `_mcp_tool`](src/pg_mcp/server.py); [tests/test_error_results.py](tests/test_error_results.py), [test_generic_clinic.py `test_refusal_is_an_error_result_over_stdio`](tests/integration/test_generic_clinic.py)). Until Dec 2026 a refusal came back with `isError: false`; a client that read only the text sees no change.
 
 ## Security model
 
@@ -129,7 +129,7 @@ Read-only is a property of the database role and the transaction, so it does not
 
 | Layer | Code | Stops | Test |
 |---|---|---|---|
-| Keyword blocklist | [server.py `BLOCKED_KEYWORDS`](src/pg_mcp/server.py), [sql_guard.py `blank_string_literals`](src/pg_mcp/sql_guard.py) | Obvious DDL/DML and `COPY` outside string literals, before a connection is used (`WHERE title ILIKE '%update%'` runs; a keyword in a comment or in a string passed to a function such as `ts_stat` is still refused) | [test_query_cap.py `test_blocked_keyword_never_reaches_the_database`](tests/test_query_cap.py), [tests/test_keyword_literals.py](tests/test_keyword_literals.py) |
+| Keyword blocklist | [server.py `BLOCKED_KEYWORDS`](src/pg_mcp/server.py), [sql_guard.py `blank_string_literals`](src/pg_mcp/sql_guard.py) | Obvious DDL/DML and `COPY`, before a connection is used; an early check, not a boundary. String literals are skipped only in printable-ASCII SQL with no backslash, `U&`, `UESCAPE` or unknown function (`WHERE title ILIKE '%update%'` runs); otherwise the raw text is scanned | [test_query_cap.py `test_blocked_keyword_never_reaches_the_database`](tests/test_query_cap.py), [tests/test_keyword_literals.py](tests/test_keyword_literals.py) |
 | sqlglot parse | [sql_guard.py `check_sql`](src/pg_mcp/sql_guard.py) | More than one statement, anything but SELECT / WITH ... SELECT, data-modifying CTEs, `SELECT INTO`, `FOR UPDATE`, side-effect and dynamic-SQL functions, unparseable SQL | [tests/test_sql_guard.py](tests/test_sql_guard.py) |
 | `BEGIN READ ONLY` | [server.py `_read_only`](src/pg_mcp/server.py), used by every tool | Every write, including ones hidden from the first two layers | [test_containment.py `test_database_alone_rejects`](tests/integration/test_containment.py), [test_read_only_tools.py](tests/integration/test_read_only_tools.py) |
 | Role `mcp_readonly` | [seed/init.sql](seed/init.sql) | Tables outside `authors`, `genres`, `books`; sequences; `CREATE`/`TEMP`; `pg_terminate_backend`, `pg_cancel_backend`, `pg_notify`, `pg_logical_emit_message`; inherited roles | [tests/integration/test_privileges.py](tests/integration/test_privileges.py) |

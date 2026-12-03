@@ -111,3 +111,32 @@ def test_sql_too_deep_for_the_parser_is_scanned_as_it_is():
     sql = "SELECT " + "(" * 3000 + "'x'" + ")" * 3000 + " AS c -- delete"
     assert blank_string_literals(sql) == sql
     assert _keyword_hit(blank_string_literals(sql))
+
+
+def test_sqlglot_is_the_reviewed_version():
+    """The blanking relies on sqlglot's tokenizer reading string boundaries as Postgres does. A new
+    sqlglot release must be reviewed (and the attack cases rerun) before the pin and this constant move."""
+    import importlib.metadata
+    import pathlib
+
+    from pg_mcp.sql_guard import SQLGLOT_REVIEWED_VERSION
+
+    assert importlib.metadata.version("sqlglot") == SQLGLOT_REVIEWED_VERSION
+    pyproject = (pathlib.Path(__file__).parent.parent / "pyproject.toml").read_text()
+    assert f'"sqlglot=={SQLGLOT_REVIEWED_VERSION}"' in pyproject
+
+
+@pytest.mark.parametrize("name", ["ts_stat", "ts_rewrite", "crosstab"])
+def test_sql_text_functions_are_denied_by_the_parser(name):
+    from pg_mcp.sql_guard import check_sql
+
+    assert check_sql(f"SELECT * FROM {name}(x) t") == f"function {name}() is not allowed"
+
+
+def test_review_payload_is_not_blanked():
+    from tests.keyword_literal_cases import UNICODE_GLUE_CODE_POINTS
+
+    for cp in UNICODE_GLUE_CODE_POINTS:
+        sql = STILL_REFUSED[f"unicode_glue_{ord(cp):04x}"]
+        assert blank_string_literals(sql) == sql
+        assert _keyword_hit(blank_string_literals(sql))

@@ -62,6 +62,10 @@ _FORBIDDEN_FUNCTIONS = frozenset(
         "pg_logical_emit_message",
         "txid_current",
         "pg_current_xact_id",
+        # run a text argument as SQL, so a write keyword in that text would reach Postgres
+        "ts_stat",
+        "ts_rewrite",
+        "crosstab",
     }
 )
 _FORBIDDEN_FUNCTION_PREFIXES = (
@@ -114,26 +118,22 @@ def check_sql(sql: str) -> str | None:
 
 # -- string literals the keyword blocklist may skip -------------------------
 
+# The sqlglot release the blanking below was reviewed against: its tokenizer must read string boundaries
+# the way Postgres does, so pyproject.toml pins exactly this version (test_sqlglot_is_the_reviewed_version).
+SQLGLOT_REVIEWED_VERSION = "30.37.0"
+
 # A plain '...' string with no backslash, and a $tag$...$tag$ string: Postgres and sqlglot agree on where
 # these end whatever standard_conforming_strings is. E'', U&'', N'' and anything with a backslash are kept.
 _PLAIN_STRING = re.compile(r"'(?:[^'\\]|'')*'")
 _DOLLAR_STRING = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*|)\$(.*)\$\1\$", re.DOTALL)
-# a quote or $ glued to one of these may belong to an identifier or a prefix (E'', U&'', x$a$)
-_GLUED = re.compile(r"[\w$&]")
-
-
-def _inside_unknown_function(node: exp.Expression) -> bool:
-    """True when the node is an argument of a function sqlglot does not model (exp.Anonymous), at any depth.
-
-    Every function that runs a text argument as SQL is one of these (query_to_xml, ts_stat, dblink_exec,
-    crosstab, ...), so a keyword in such a string stays visible to the blocklist.
-    """
-    parent = node.parent
-    while parent is not None:
-        if isinstance(parent, exp.Anonymous):
-            return True
-        parent = parent.parent
-    return False
+# the only characters a literal may follow: ASCII that is not a letter, digit, _, $ or &. Anything else
+# may join the literal to an identifier or a prefix in Postgres (E'', U&'', x$a$)
+_NOT_GLUED = frozenset(chr(c) for c in range(128)) - frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_$&")
+# U&"..." identifiers and UESCAPE can spell characters sqlglot does not see, so they turn blanking off
+_UNICODE_ESCAPES = re.compile(r"U&|UESCAPE", re.IGNORECASE)
+# printable ASCII plus tab, newline and carriage return; any other character turns blanking off
+_PLAIN_TEXT = re.compile(r"[\x20-\x7e\t\n\r]*")
 
 
 def _literal_span(sql: str, node: exp.Expression) -> tuple[int, int] | None:
@@ -149,7 +149,7 @@ def _literal_span(sql: str, node: exp.Expression) -> tuple[int, int] | None:
             return None
     elif _PLAIN_STRING.fullmatch(raw) is None:
         return None
-    if start > 0 and _GLUED.match(sql[start - 1]):
+    if start > 0 and sql[start - 1] not in _NOT_GLUED:
         return None
     return start, end
 
@@ -157,13 +157,15 @@ def _literal_span(sql: str, node: exp.Expression) -> tuple[int, int] | None:
 def blank_string_literals(sql: str) -> str:
     """The SQL with string literals replaced by spaces, for the keyword blocklist only.
 
-    A literal is blanked only when there is no doubt it is data: the SQL parses as exactly one
-    statement and holds no backslash, the literal is a plain '...' or $tag$...$tag$ string, and it is
-    not an argument of a function sqlglot does not model (such functions may run their text as SQL).
-    Anything else, comments and quoted identifiers included, is returned unchanged, so the blocklist
-    refuses at least what it refused before for every SQL that is not one plain read.
+    Blanking happens only when there is no doubt: the SQL is printable ASCII, tab, newline and carriage
+    return only (Postgres reads some non-ASCII characters as identifier characters where sqlglot sees whitespace), holds no backslash, no U& and no
+    UESCAPE, parses as exactly one statement, and calls no function sqlglot does not model anywhere
+    (such a function may run text as SQL, and a literal can reach it through a CTE or subquery). Then
+    each plain '...' or $tag$...$tag$ literal that follows an ASCII separator is blanked. Otherwise the
+    SQL is returned unchanged, comments and quoted identifiers always stay, so the blocklist refuses at
+    least what it refused before whenever there is doubt.
     """
-    if "\\" in sql:
+    if not _PLAIN_TEXT.fullmatch(sql) or "\\" in sql or _UNICODE_ESCAPES.search(sql):
         return sql
     try:
         statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
@@ -171,12 +173,13 @@ def blank_string_literals(sql: str) -> str:
         return sql
     if len(statements) != 1:
         return sql
+    root = statements[0]
+    if any(isinstance(node, exp.Anonymous) for node in root.walk()):
+        return sql
 
     out = list(sql)
-    for node in statements[0].walk():
+    for node in root.walk():
         if not (isinstance(node, exp.RawString) or (isinstance(node, exp.Literal) and node.is_string)):
-            continue
-        if _inside_unknown_function(node):
             continue
         span = _literal_span(sql, node)
         if span is not None:

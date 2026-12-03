@@ -158,9 +158,9 @@ class PoolTimeout(Exception):
 
 
 class Refusal(str):
-    """The text of a refused call ("Error: ..."). A Python caller gets the text; over MCP the
-    result is marked isError: true (_mcp_tool), like a database error, so an agent that
-    branches on isError never takes a refused write for a success."""
+    """The text of a refused call or a withheld result ("Error: ..."). A Python caller gets the
+    text; over MCP the result is marked isError: true (_mcp_tool), like a database error, so an
+    agent that branches on isError never takes a refused write or a withheld result for a success."""
 
 
 class QueryError(ToolError):
@@ -221,7 +221,7 @@ class _Call:
 
     def ok(self, body: str, rows: int, from_db: bool = True) -> str:
         text = untrusted_block(body, MAX_BYTES) if from_db else truncate_utf8(body, MAX_BYTES)
-        return text if self._audit("ok", text, rows) else AUDIT_FAILED
+        return text if self._audit("ok", text, rows) else Refusal(AUDIT_FAILED)
 
     def cancelled(self) -> None:
         """The caller went away first (client timeout, MCP cancel): record it, unless already recorded."""

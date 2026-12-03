@@ -93,3 +93,12 @@ def test_refusal_over_http_is_an_error_result(db):
     result = r.json()["result"]
     assert result["isError"] is True
     assert result["content"][0]["text"].startswith("Error: only SELECT queries are allowed")
+
+
+def test_withheld_successful_result_is_an_error_result(db, monkeypatch, tmp_path):
+    """A read whose audit record cannot be written is withheld; over MCP that is an error, not a success."""
+    monkeypatch.setenv("PG_MCP_AUDIT_LOG", str(tmp_path / "missing-dir" / "audit.jsonl"))
+    result = _call("query", {"sql": "SELECT title FROM books"})
+    assert result.isError is True
+    assert result.content[0].text == server.AUDIT_FAILED
+    assert "Kindred" not in result.content[0].text
