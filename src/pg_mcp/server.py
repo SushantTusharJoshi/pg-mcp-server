@@ -566,10 +566,6 @@ async def search_books(
     return call.ok(body, rows=len(rows))
 
 
-# -- build_mcp ---------------------------------------------------------------
-# What it does: builds the FastMCP server with the generic tools, plus search_books only when asked.
-# Catch it:     "How does one server work on any Postgres without exposing tools that assume one schema?"
-# Card:         docs/cards/build-mcp.md
 @functools.cache  # one wrapper per tool, so every build_mcp registers the same function object
 def _mcp_tool(fn):
     """The tool as registered with FastMCP: same name, signature and description, but a Refusal
@@ -589,6 +585,10 @@ def _mcp_tool(fn):
     return tool
 
 
+# -- build_mcp ---------------------------------------------------------------
+# What it does: builds the FastMCP server with the generic tools, plus search_books only when asked.
+# Catch it:     "How does one server work on any Postgres without exposing tools that assume one schema?"
+# Card:         docs/cards/build-mcp.md
 def build_mcp(bookstore_tools: bool) -> FastMCP:
     """The MCP server: inspect_schema and query always, search_books only for the bookstore schema."""
     server = FastMCP(

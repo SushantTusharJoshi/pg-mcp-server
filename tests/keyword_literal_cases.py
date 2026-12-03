@@ -54,6 +54,7 @@ STILL_REFUSED = {
     # arguments of functions sqlglot does not model: some run their text as SQL
     "ts_stat": "SELECT * FROM ts_stat('DELETE FROM books RETURNING title')",
     "ts_stat_dollar": "SELECT * FROM ts_stat($$DELETE FROM books RETURNING title$$)",
+    "ts_stat_qualified": "SELECT * FROM pg_catalog.ts_stat('DELETE FROM books RETURNING title')",
     "crosstab": "SELECT * FROM crosstab('DELETE FROM books RETURNING 1')",
     "query_to_xml": "SELECT query_to_xml('DELETE FROM books RETURNING 1', true, true, '')",
     "query_to_xml_qualified": "SELECT pg_catalog.query_to_xml($$DELETE FROM books RETURNING 1$$, true, true, '')",

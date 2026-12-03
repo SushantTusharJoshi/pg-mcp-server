@@ -167,7 +167,7 @@ def blank_string_literals(sql: str) -> str:
         return sql
     try:
         statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
-    except (ParseError, TokenError):
+    except Exception:  # any parser failure (RecursionError on deep nesting too): scan the text as it is
         return sql
     if len(statements) != 1:
         return sql

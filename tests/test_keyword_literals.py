@@ -83,3 +83,31 @@ def test_nothing_is_blanked_when_in_doubt(sql):
 def test_refusal_message_is_unchanged(no_db):
     out = asyncio.run(server.query("SELECT 1 -- update"))
     assert out == "Error: only SELECT queries are allowed. DDL/DML statements are blocked."
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "query_to_xml('q', true, true, '')",
+        "query_to_xmlschema('q', true, true, '')",
+        "query_to_xml_and_xmlschema('q', true, true, '')",
+        "ts_stat('q')",
+        "pg_catalog.ts_stat('q')",
+        "ts_rewrite('a'::tsquery, 'q')",
+        "crosstab('q')",
+        "dblink('c', 'q')",
+        "dblink_exec('c', 'q')",
+    ],
+)
+def test_functions_that_run_sql_text_keep_their_literals_scanned(call):
+    """These run their text argument as SQL. sqlglot does not model them (exp.Anonymous), so their
+    literals are never blanked; if a sqlglot upgrade starts modelling one, this fails first."""
+    sql = f"SELECT {call}"
+    assert blank_string_literals(sql) == sql
+
+
+def test_sql_too_deep_for_the_parser_is_scanned_as_it_is():
+    """sqlglot raises RecursionError on deep nesting; the blocklist then scans the raw text, as before."""
+    sql = "SELECT " + "(" * 3000 + "'x'" + ")" * 3000 + " AS c -- delete"
+    assert blank_string_literals(sql) == sql
+    assert _keyword_hit(blank_string_literals(sql))
