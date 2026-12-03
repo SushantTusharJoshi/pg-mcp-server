@@ -59,15 +59,40 @@ def test_every_tool_writes_a_record(monkeypatch, _audit_to_tmp):
     asyncio.run(server.inspect_schema())
     asyncio.run(server.inspect_schema("books"))
     asyncio.run(server.query("SELECT 1"))
-    asyncio.run(server.search_books("SEARCH-TERM-SECRET", min_rating=4.25))
+    # a bound value that cannot occur by chance in a record: "4.25" used to match timestamps such as 13:04:04.251
+    asyncio.run(server.search_books("SEARCH-TERM-SECRET", min_rating=3.14159))
 
     recs = _records(_audit_to_tmp)
     assert [r["tool"] for r in recs] == ["inspect_schema", "inspect_schema", "query", "search_books"]
     assert all(r["outcome"] == "ok" for r in recs)
     raw = _audit_to_tmp.read_text()
     assert "SEARCH-TERM-SECRET" not in raw
-    assert "4.25" not in raw
+    assert "3.14159" not in raw
+    # and per field, as parsed: no value is, or holds, the bound rating
+    assert not [v for r in recs for v in r.values() if v == 3.14159 or "3.14159" in str(v)]
     assert recs[3]["param_count"] == 3
+
+
+def test_bound_value_check_does_not_match_timestamps(monkeypatch, _audit_to_tmp):
+    """Regression for the flaky check above: at 13:04:04.251 the old value 4.25 was in the timestamp."""
+    from datetime import datetime, timezone
+
+    from pg_mcp import audit
+
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 3, 13, 4, 4, 251000, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(audit, "datetime", FrozenClock)
+    fakes.install(monkeypatch, server, fakes.Conn(fetch_rows={"FROM books b": [fakes.BOOK]}))
+    asyncio.run(server.search_books("x", min_rating=3.14159))
+    raw = _audit_to_tmp.read_text()
+    (rec,) = _records(_audit_to_tmp)
+    assert rec["ts"] == "2026-12-03T13:04:04.251+00:00"
+    assert "4.25" in raw  # the old check would have failed here
+    assert "3.14159" not in raw
+    assert not [v for v in rec.values() if v == 3.14159 or "3.14159" in str(v)]
 
 
 def test_refusal_is_recorded(monkeypatch, _audit_to_tmp):

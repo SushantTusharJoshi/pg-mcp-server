@@ -24,10 +24,12 @@ import re
 import sys
 import threading
 import time
+import types
 from datetime import datetime, timezone
 
 from pg_mcp.sql_guard import redact_sql
 
+fcntl: types.ModuleType | None
 try:
     import fcntl
 except ImportError:  # not Unix: no cross-process lock, one writer per file
@@ -294,6 +296,29 @@ def build_rate_limited_record(*, caller: str, client: str | None, rejected: int)
     if client is not None:
         record["client"] = client
     record["rejected"] = rejected
+    return record
+
+
+# a 403 lists the denied tool names; a name the server does not register is written as this,
+# so client-chosen text never reaches the audit file
+UNKNOWN_TOOL = "?"
+
+
+def build_http_refused_record(*, outcome: str, caller: str, client: str | None = None,
+                              denied: list[str] | None = None) -> dict:
+    """An HTTP request refused with 401 (`unauthorized`) or 403 (`forbidden`) before any tool ran.
+
+    Same fields as a tool record, with no SQL. A 403 carries `denied` (the refused tool names,
+    unregistered ones as `?`) and `tool` when exactly one registered tool was refused. A 401 carries
+    `client`, the TCP peer address. Never the token, the body or the arguments.
+    """
+    tool = denied[0] if denied and len(denied) == 1 and denied[0] != UNKNOWN_TOOL else None
+    record = build_record(tool=tool, sql=None, param_count=0, rows=0, output_bytes=0,
+                          duration_ms=0.0, outcome=outcome, caller=caller)
+    if client is not None:
+        record["client"] = client
+    if denied is not None:
+        record["denied"] = denied
     return record
 
 

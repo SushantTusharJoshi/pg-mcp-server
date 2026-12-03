@@ -81,7 +81,9 @@ def test_scheme_is_case_insensitive(client):
 def test_disallowed_tool_is_403(client, _audit_to_tmp):
     r = _post(client, _call("query", {"sql": "SELECT 1"}), token=SCHEMA_ONLY)
     assert r.status_code == 403
-    assert not _audit_to_tmp.exists() or "query" not in _audit_to_tmp.read_text()
+    # the refused call never ran: its only audit record is the 403 itself (forbidden), no ok/refused/error
+    records = [json.loads(line) for line in _audit_to_tmp.read_text().splitlines()]
+    assert [rec["outcome"] for rec in records] == ["forbidden"]
 
 
 def test_restricted_token_can_call_its_tool(client):
@@ -278,3 +280,76 @@ def test_stdio_lists_every_registered_tool():
     handler = server.mcp._mcp_server.request_handlers[types.ListToolsRequest]
     result = asyncio.run(handler(types.ListToolsRequest(method="tools/list")))
     assert {t.name for t in result.root.tools} == {"inspect_schema", "query", "search_books"}
+
+
+# -- 401 and 403 are audited ---------------------------------------------------------------
+
+
+def _records(path):
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_401_is_audited_without_the_token(client, _audit_to_tmp):
+    guess = "guess-" + secrets.token_urlsafe(16)
+    assert _post(client, _call("query", {"sql": "SELECT 'arg-401'"})).status_code == 401
+    assert _post(client, _call("query", {"sql": "SELECT 'arg-401'"}), token=guess).status_code == 401
+    assert client.get("/mcp", headers=HEADERS).status_code == 401
+    records = _records(_audit_to_tmp)
+    assert [r["outcome"] for r in records] == ["unauthorized"] * 3
+    for rec in records:
+        assert rec["caller"] == "unauthenticated"
+        assert rec["client"] == "testclient"  # Starlette's TestClient peer address
+        assert rec["tool"] is None and rec["sql"] is None and rec["sql_sha256"] is None
+        assert "denied" not in rec
+    text = _audit_to_tmp.read_text()
+    assert guess not in text and "arg-401" not in text
+
+
+def test_403_is_audited_with_the_tool_never_the_token(client, _audit_to_tmp):
+    r = _post(client, _call("query", {"sql": "SELECT 'arg-403'"}), token=SCHEMA_ONLY)
+    assert r.status_code == 403
+    (rec,) = _records(_audit_to_tmp)
+    assert rec["outcome"] == "forbidden"
+    assert rec["caller"] == "catalog-bot"
+    assert rec["tool"] == "query"
+    assert rec["denied"] == ["query"]
+    assert rec["sql"] is None and rec["rows"] == 0
+    assert "client" not in rec
+    text = _audit_to_tmp.read_text()
+    assert SCHEMA_ONLY not in text and "arg-403" not in text
+
+
+def test_403_record_never_holds_client_chosen_tool_names(client, _audit_to_tmp):
+    """A name the server does not register is written as ?, so a client cannot put its own text in the file."""
+    planted = "planted-" + secrets.token_urlsafe(8)
+    batch = [_call("query", {"sql": "SELECT 1"}, 1), _call(planted, {}, 2), _call(planted + "x", {}, 3)]
+    assert _post(client, batch, token=SCHEMA_ONLY).status_code == 403
+    (rec,) = _records(_audit_to_tmp)
+    assert rec["outcome"] == "forbidden"
+    assert rec["denied"] == ["?", "query"]
+    assert rec["tool"] is None  # more than one name refused
+    assert planted not in _audit_to_tmp.read_text()
+
+
+def test_allowed_call_writes_no_refusal_record(client, _audit_to_tmp):
+    assert _post(client, _call("inspect_schema", {}), token=SCHEMA_ONLY).status_code == 200
+    assert [r["outcome"] for r in _records(_audit_to_tmp)] == ["ok"]
+
+
+def test_401_and_403_still_sent_when_the_audit_write_fails(client, monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("PG_MCP_AUDIT_LOG", str(tmp_path / "missing-dir" / "audit.jsonl"))
+    assert _post(client, _call("query", {"sql": "SELECT 1"})).status_code == 401
+    assert _post(client, _call("query", {"sql": "SELECT 1"}), token=SCHEMA_ONLY).status_code == 403
+    assert caplog.text.count("audit write failed") == 2
+
+
+def test_refusal_records_join_the_signed_chain(client, monkeypatch, _audit_to_tmp):
+    from pg_mcp import audit
+
+    key = secrets.token_hex(32)
+    monkeypatch.setenv("PG_MCP_AUDIT_HMAC_KEY", key)
+    assert _post(client, _call("inspect_schema", {}), token=SCHEMA_ONLY).status_code == 200
+    assert _post(client, _call("query", {"sql": "SELECT 1"})).status_code == 401
+    assert _post(client, _call("query", {"sql": "SELECT 1"}), token=SCHEMA_ONLY).status_code == 403
+    count, problems, _ = audit.verify_files([str(_audit_to_tmp)], key.encode())
+    assert (count, problems) == (3, [])

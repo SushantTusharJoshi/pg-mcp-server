@@ -61,6 +61,14 @@ _FORBIDDEN_FUNCTIONS = frozenset(
         "pg_logical_emit_message",
         "txid_current",
         "pg_current_xact_id",
+        # run a text argument as SQL, so a write keyword in that text would reach Postgres
+        "ts_stat",
+        "ts_rewrite",
+        "crosstab",
+        "crosstab2",
+        "crosstab3",
+        "crosstab4",
+        "connectby",
     }
 )
 _FORBIDDEN_FUNCTION_PREFIXES = (
@@ -79,7 +87,7 @@ def _function_name(node: exp.Func) -> str:
     return node.sql_name().lower()
 
 
-def _is_read(root: exp.Expression) -> bool:
+def _is_read(root: exp.Expr) -> bool:
     while isinstance(root, (exp.Subquery, exp.Paren)):
         root = root.this
     return isinstance(root, (exp.Select, exp.SetOperation))
@@ -109,6 +117,11 @@ def check_sql(sql: str) -> str | None:
                 return f"function {name}() is not allowed"
 
     return None
+
+
+# The sqlglot release the parser checks and the audit redaction were reviewed against; pyproject.toml pins
+# exactly this version (test_sqlglot_is_the_reviewed_version), so an upgrade is a reviewed change.
+SQLGLOT_REVIEWED_VERSION = "30.37.0"
 
 
 # -- redaction for the audit log ---------------------------------------------

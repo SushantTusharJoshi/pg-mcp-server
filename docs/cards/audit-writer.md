@@ -14,7 +14,7 @@ Log the shape of the query, not its values. Parse the SQL and replace every lite
 
 ```mermaid
 flowchart TD
-    A["tool call finished: ok, refused, error or cancelled"] --> B["ts, tool, caller, outcome"]
+    A["tool call finished: ok, refused, error or cancelled; or HTTP 429, 401, 403"] --> B["ts, tool, caller, outcome"]
     B --> C{"SQL for this call?"}
     C -- no --> E["sql null"]
     C -- yes --> D["sqlglot: literals to ?, comments dropped, re-tokenize"]

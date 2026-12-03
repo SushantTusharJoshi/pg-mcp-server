@@ -15,9 +15,9 @@ The agent writes the SQL, so no string check can be the boundary. Put the bounda
 ```mermaid
 flowchart TD
     A["agent sends sql + params"] --> B{"write keyword?"}
-    B -- yes --> R1["refuse, audit 'refused'"]
+    B -- yes --> R1["refuse (isError true), audit 'refused'"]
     B -- no --> C{"sqlglot: exactly one SELECT, no writes, no side-effect functions?"}
-    C -- no --> R2["refuse with reason, audit 'refused'"]
+    C -- no --> R2["refuse with reason (isError true), audit 'refused'"]
     C -- yes --> D["BEGIN READ ONLY + SET LOCAL statement_timeout"]
     D --> E[["read cursor rows until row cap or byte cap"]]
     E --> F{"any rows?"}
@@ -30,6 +30,8 @@ flowchart TD
 - Nov 4 audit: the cap was `SELECT * FROM (agent sql) LIMIT n`, so a trailing `--` commented the LIMIT out. Now rows are read from a cursor and reading stops at the cap. Test: `tests/test_query_cap.py`.
 - Added the sqlglot layer: one statement only, data-modifying CTEs refused. Test: `tests/test_sql_guard.py`.
 - Added a byte cap because 100 very wide rows can still be megabytes. Test: `tests/test_output.py::test_query_stops_reading_at_the_byte_cap`.
+- Tried and dropped (night 2 item 3): skipping keywords inside string literals so that `WHERE title ILIKE '%update%'` runs. A parser-based exception is unsafe with sqlglot, because its tokenizer reads some SQL differently from Postgres. Two review findings each hid a real DELETE from both Python layers: a non-ASCII character such as U+00A0 next to `$a$` (Postgres reads it as part of an identifier), and `#--` or `/*` after the root operators `|/` and `||/`. A future version could use Postgres's own parser (libpg_query). The blocklist still matches literals and fails closed; bind the text as `$1` instead. Tests: `tests/test_keyword_literals.py`, `tests/integration/test_keyword_literals.py`.
+- A refusal came back as an ordinary result (`isError: false`) whose text started with `Error:`, while a database error had `isError: true`, so an agent branching on `isError` took a refused write for a success. Now `_Call.refuse` returns a `Refusal` and the registered tool (`_mcp_tool`) turns it into an MCP error result with the same text (raising `ToolError` would have put FastMCP's `Error executing tool ...` in front). Python callers of `query()` still get the text. Tests: `tests/test_error_results.py`, `test_refusal_is_an_error_result_over_stdio`.
 
 ## Interviewer questions
 

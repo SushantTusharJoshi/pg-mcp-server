@@ -54,6 +54,7 @@ flowchart TB
   subgraph ci["CI: .github/workflows/ci.yml, every push to main and pull request"]
     direction TB
     lint["lint: ruff check src/ tests/"]
+    typecheck["typecheck: mypy src/<br/>settings in pyproject.toml [tool.mypy]"]
     unit["test: pytest -m 'not integration'<br/>tests/test_sql_guard.py, test_server.py, test_output.py,<br/>test_audit.py, test_http_auth.py, test_query_cap.py, test_config.py,<br/>test_generic_mode.py, test_inspect_schema.py, test_concurrency.py"]
     svc[("postgres:16 service container")]
     seed["scripts/run_integration.sh:<br/>psql -f seed/init.sql"]
@@ -120,6 +121,8 @@ Agent calls: query(sql="SELECT query_to_xml('select 1', true, true, '')")
 
 (Columns are tab-separated in the real output.)
 
+A refusal (including a read whose SQL text holds a blocked keyword, even inside a string literal: bind it as `$1` instead; why: [SECURITY.md](SECURITY.md#residual-risks)), a result withheld because its audit record could not be written, and a database error all come back as MCP error results (`isError: true`), text starting with `Error:`, so an agent can branch on `isError` ([server.py `Refusal`, `_mcp_tool`](src/pg_mcp/server.py); [tests/test_error_results.py](tests/test_error_results.py), [test_generic_clinic.py `test_refusal_is_an_error_result_over_stdio`](tests/integration/test_generic_clinic.py)). Until Dec 2026 a refusal came back with `isError: false`; a client that read only the text sees no change.
+
 ## Security model
 
 Read-only is a property of the database role and the transaction, so it does not depend on the agent behaving. Each layer, what it stops, and the test that shows it:
@@ -133,7 +136,7 @@ Read-only is a property of the database role and the transaction, so it does not
 | Role `clinic_readonly` (generic mode) | [seed/sample_clinic.sql](seed/sample_clinic.sql) | The same grants and revokes on a second schema; the ungranted `billing_notes` is unreadable and unlisted | [tests/integration/test_generic_clinic.py](tests/integration/test_generic_clinic.py) |
 | Statement timeout | [server.py `_read_only`](src/pg_mcp/server.py), used by every tool | Long-running queries (`pg_sleep`) | [test_containment.py `test_pg_sleep_is_cancelled_by_statement_timeout`](tests/integration/test_containment.py), [test_read_only_tools.py](tests/integration/test_read_only_tools.py) |
 | Row cap and byte cap | [server.py `query`](src/pg_mcp/server.py), [output.py](src/pg_mcp/output.py) | Huge results, `LIMIT ALL`, trailing `--`, wide rows | [test_containment.py `test_limit_bypass_attempts_stay_capped`](tests/integration/test_containment.py), [tests/test_query_cap.py](tests/test_query_cap.py), [tests/test_output.py](tests/test_output.py) |
-| Untrusted-data fence | [output.py `untrusted_block`](src/pg_mcp/output.py) | Database text passing as instructions; a row faking the end of the block | [test_output.py `test_a_row_cannot_close_the_fence`](tests/test_output.py) |
+| Untrusted-data fence | [output.py `untrusted_block`](src/pg_mcp/output.py) | Database text passing as instructions; a row faking the end of the block | [test_output.py `test_a_row_cannot_close_the_fence`](tests/test_output.py), [integration/test_injection_row.py](tests/integration/test_injection_row.py) (seeded row in Postgres) |
 | Audit log | [audit.py](src/pg_mcp/audit.py) | Calls without a record; values leaking into the record; with `PG_MCP_AUDIT_HMAC_KEY`, edited, deleted or reordered records going unnoticed; a file growing without bound (size rotation) | [tests/test_audit.py](tests/test_audit.py), [tests/test_audit_integrity.py](tests/test_audit_integrity.py) |
 | HTTP bearer tokens | [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py), [http_app.py `filter_tools_list_per_token`](src/pg_mcp/http_app.py) | Unauthenticated requests (401), tools outside a token's list (403); `tools/list` shows a token only its tools | [tests/test_http_auth.py](tests/test_http_auth.py) |
 | HTTP rate limit | [ratelimit.py](src/pg_mcp/ratelimit.py), [auth.py `BearerAuthMiddleware`](src/pg_mcp/auth.py) | One token or one unauthenticated address flooding the server (429 with `Retry-After`, audited) | [tests/test_rate_limit.py](tests/test_rate_limit.py) |
@@ -189,7 +192,7 @@ In generic mode (`PG_MCP_BOOKSTORE_TOOLS=0`) list only `query` and `inspect_sche
 
 Each point below has a test in [tests/test_http_auth.py](tests/test_http_auth.py):
 
-- Missing or wrong token: `401` (`test_missing_token_is_401`, `test_wrong_token_is_401`). A `tools/call` for a tool outside the token's list: `403` (`test_disallowed_tool_is_403`, `test_batch_with_a_disallowed_tool_is_403`).
+- Missing or wrong token: `401` (`test_missing_token_is_401`, `test_wrong_token_is_401`). A `tools/call` for a tool outside the token's list: `403` (`test_disallowed_tool_is_403`, `test_batch_with_a_disallowed_tool_is_403`). Each `401` and `403` writes an audit record, `outcome: "unauthorized"` or `"forbidden"`, without the token or the request body (`test_401_is_audited_without_the_token`, `test_403_is_audited_with_the_tool_never_the_token`).
 - Rate limit, in process memory: over `PG_MCP_RATE_LIMIT_PER_MIN` requests a minute for one token (default 120), or `PG_MCP_RATE_LIMIT_UNAUTH_PER_MIN` for one client address without a valid token (default 10), the answer is `429` with `Retry-After` and an audit record `outcome: "rate_limited"`, checked before `401` and `403` ([ratelimit.py](src/pg_mcp/ratelimit.py), tests in [tests/test_rate_limit.py](tests/test_rate_limit.py)). Each server process keeps its own count, and behind a proxy all clients without a token share the proxy's address: `X-Forwarded-For` is ignored (uvicorn runs with `proxy_headers=False`, test: [tests/test_proxy_headers.py](tests/test_proxy_headers.py)).
 - `tools/list` shows each token only the tools it may call (`test_tools_list_differs_per_token`); the list is a convenience, the `403` above is the check (`test_unlisted_tools_are_still_refused`).
 - Tokens are compared in constant time (`test_compare_is_constant_time_and_checks_every_entry`), never logged (`test_tokens_never_logged`), never echoed in errors (`test_error_responses_do_not_echo_the_token`); the token ID is recorded as the audit caller (`test_allowed_tool_runs_and_audit_names_the_token`).
@@ -198,7 +201,7 @@ Each point below has a test in [tests/test_http_auth.py](tests/test_http_auth.py
 
 ## Audit log
 
-Every tool call appends one JSON line to `PG_MCP_AUDIT_LOG` (default `./pg-mcp-audit.jsonl`, created `0600`), refusals, errors and cancelled calls included ([audit.py](src/pg_mcp/audit.py); `test_every_tool_writes_a_record`, `test_refusal_is_recorded`, `test_audit_file_is_private` in [tests/test_audit.py](tests/test_audit.py)). An example record (illustrative values):
+Every tool call appends one JSON line to `PG_MCP_AUDIT_LOG` (default `./pg-mcp-audit.jsonl`, created `0600`), refusals, errors and cancelled calls included, and so are HTTP `429`, `401` and `403` refusals ([audit.py](src/pg_mcp/audit.py); `test_every_tool_writes_a_record`, `test_refusal_is_recorded`, `test_audit_file_is_private` in [tests/test_audit.py](tests/test_audit.py)). An example record (illustrative values):
 
 ```json
 {"ts":"2026-11-27T15:04:12.381+00:00","tool":"query","caller":"stdio","outcome":"ok","sql":"SELECT title FROM books WHERE isbn = ? AND title ILIKE $1","sql_sha256":"5b0c...e1","sql_unparsed":false,"param_count":1,"rows":1,"output_bytes":243,"duration_ms":3.71}

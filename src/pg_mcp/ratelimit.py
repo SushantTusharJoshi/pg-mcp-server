@@ -93,7 +93,8 @@ class RateLimiter:
 
     def drain(self) -> list[tuple[str, int]]:
         """Every unwritten 429 count (at shutdown)."""
-        now, out = self._clock(), []
+        now = self._clock()
+        out: list[tuple[str, int]] = []
         for key, bucket in self._buckets.items():
             self._take(key, bucket, now, out)
         return out
