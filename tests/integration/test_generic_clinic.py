@@ -111,6 +111,27 @@ def test_quick_start_over_stdio(tmp_path):
     assert outcomes == ["ok", "ok", "refused"]
 
 
+def test_refusal_is_an_error_result_over_stdio(tmp_path):
+    """A real MCP client sees a refused write as isError: true, like a database error, and a read as false."""
+    env = dict(os.environ, PG_MCP_AUDIT_LOG=str(tmp_path / "audit.jsonl"))
+    params = StdioServerParameters(command=sys.executable, args=["-m", "pg_mcp.server"], env=env)
+
+    async def go():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            ok = await session.call_tool("query", {"sql": "SELECT count(*) AS n FROM patients"})
+            refused = await session.call_tool("query", {"sql": "DELETE FROM patients"})
+            parsed = await session.call_tool("query", {"sql": "SELECT 1; SELECT 2"})
+            db_error = await session.call_tool("query", {"sql": "SELECT * FROM billing_notes"})
+            return ok, refused, parsed, db_error
+
+    ok, refused, parsed, db_error = asyncio.run(go())
+    assert ok.isError is False
+    assert refused.isError is True and refused.content[0].text.startswith("Error: only SELECT")
+    assert parsed.isError is True and parsed.content[0].text.startswith("Error: query refused")
+    assert db_error.isError is True and "42501" in db_error.content[0].text
+
+
 # -- the generic tools work on a schema they have never seen ---------------------
 
 

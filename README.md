@@ -120,6 +120,8 @@ Agent calls: query(sql="SELECT query_to_xml('select 1', true, true, '')")
 
 (Columns are tab-separated in the real output.)
 
+A refusal and a database error both come back as MCP error results (`isError: true`), text starting with `Error:`, so an agent can branch on `isError` ([server.py `Refusal`, `_mcp_tool`](src/pg_mcp/server.py); [tests/test_error_results.py](tests/test_error_results.py), [test_generic_clinic.py `test_refusal_is_an_error_result_over_stdio`](tests/integration/test_generic_clinic.py)). Until Dec 2026 a refusal came back with `isError: false`; a client that read only the text sees no change.
+
 ## Security model
 
 Read-only is a property of the database role and the transaction, so it does not depend on the agent behaving. Each layer, what it stops, and the test that shows it:

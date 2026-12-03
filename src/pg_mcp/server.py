@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import functools
 import logging
 import math
 import os
@@ -13,6 +14,7 @@ from typing import NoReturn
 import asyncpg
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 
 from pg_mcp.audit import AuditLog, build_record, startup_check
 from pg_mcp.output import truncate_utf8, untrusted_block
@@ -155,6 +157,12 @@ class PoolTimeout(Exception):
     """No pooled connection became free within POOL_ACQUIRE_TIMEOUT_S."""
 
 
+class Refusal(str):
+    """The text of a refused call ("Error: ..."). A Python caller gets the text; over MCP the
+    result is marked isError: true (_mcp_tool), like a database error, so an agent that
+    branches on isError never takes a refused write for a success."""
+
+
 class QueryError(ToolError):
     """A database error, with the server message fenced as untrusted data."""
 
@@ -208,8 +216,8 @@ class _Call:
             return False
         return True
 
-    def refuse(self, text: str) -> str:
-        return text if self._audit("refused", text) else AUDIT_FAILED
+    def refuse(self, text: str) -> Refusal:
+        return Refusal(text if self._audit("refused", text) else AUDIT_FAILED)
 
     def ok(self, body: str, rows: int, from_db: bool = True) -> str:
         text = untrusted_block(body, MAX_BYTES) if from_db else truncate_utf8(body, MAX_BYTES)
@@ -559,6 +567,25 @@ async def search_books(
 # What it does: builds the FastMCP server with the generic tools, plus search_books only when asked.
 # Catch it:     "How does one server work on any Postgres without exposing tools that assume one schema?"
 # Card:         docs/cards/build-mcp.md
+@functools.cache  # one wrapper per tool, so every build_mcp registers the same function object
+def _mcp_tool(fn):
+    """The tool as registered with FastMCP: same name, signature and description, but a Refusal
+    comes back as an MCP error result (isError: true) with its text unchanged, starting "Error:".
+    Raising ToolError would also set isError, but FastMCP would put "Error executing tool ..."
+    in front of the text."""
+
+    @functools.wraps(fn)
+    async def tool(*args, **kwargs):
+        out = await fn(*args, **kwargs)
+        if isinstance(out, Refusal):
+            # structuredContent matches the {"result": str} output schema FastMCP derives from `-> str`
+            return CallToolResult(content=[TextContent(type="text", text=str(out))],
+                                  structuredContent={"result": str(out)}, isError=True)
+        return out
+
+    return tool
+
+
 def build_mcp(bookstore_tools: bool) -> FastMCP:
     """The MCP server: inspect_schema and query always, search_books only for the bookstore schema."""
     server = FastMCP(
@@ -566,11 +593,11 @@ def build_mcp(bookstore_tools: bool) -> FastMCP:
         instructions="Read-only PostgreSQL tools for AI agents",
     )
     # STEP: the generic tools ask the catalog and run agent SQL, so they fit any schema
-    server.add_tool(inspect_schema)
-    server.add_tool(query)
+    server.add_tool(_mcp_tool(inspect_schema))
+    server.add_tool(_mcp_tool(query))
     # DECISION: search_books names books, authors and genres -> register it only for the bookstore
     if bookstore_tools:
-        server.add_tool(search_books)
+        server.add_tool(_mcp_tool(search_books))
     # RETURN: an unregistered tool is absent from tools/list, and HTTP tokens naming it fail at startup
     return server
 
