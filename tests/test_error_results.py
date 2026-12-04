@@ -113,8 +113,8 @@ def test_withheld_successful_result_is_an_error_result(db, monkeypatch, tmp_path
     [
         # a server error quoting a row value
         asyncpg.exceptions.InvalidTextRepresentationError('invalid input syntax for type integer: "secret-in-row"'),
-        # a client-side error quoting a parameter value (not a PostgresError)
-        asyncpg.exceptions.DataError("invalid input for query argument $1: 'secret-in-row' (expected int)"),
+        # a client-side error quoting a parameter value (not a PostgresError, so it reaches the SDK as a crash)
+        asyncpg.exceptions._base.DataError("invalid input for query argument $1: 'secret-in-row' (expected int)"),
     ],
 )
 def test_failed_call_leaves_no_values_in_the_log(monkeypatch, caplog, err):
@@ -125,3 +125,8 @@ def test_failed_call_leaves_no_values_in_the_log(monkeypatch, caplog, err):
     assert result.is_error is True
     assert "secret-in-row" not in caplog.text
     assert all("secret-in-row" not in str(r.exc_info) for r in caplog.records)
+
+
+def test_client_side_error_case_is_not_a_postgres_error():
+    """The second case above must take the SDK's crash path (traceback logged at ERROR), not the ToolError one."""
+    assert not issubclass(asyncpg.exceptions._base.DataError, asyncpg.PostgresError)

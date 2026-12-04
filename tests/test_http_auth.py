@@ -410,3 +410,43 @@ def test_modern_refusal_is_an_error_result(three):
     assert r.status_code == 200
     assert r.json()["result"]["isError"] is True
     assert r.json()["result"]["content"][0]["text"].startswith("Error: only SELECT queries are allowed")
+
+
+def test_subscriptions_listen_is_not_served(three, _audit_to_tmp):
+    """mcp 2.x would hold an open stream per listen request, outside the rate limit and the audit log."""
+    meta = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen",
+            "params": {"notifications": {"toolsListChanged": True}, "_meta": meta}}
+    headers = dict(HEADERS, **{"MCP-Protocol-Version": MODERN, "Mcp-Method": "subscriptions/listen",
+                               "Authorization": f"Bearer {FULL}"})
+    # streamed, so a served listen (an endless event stream) fails here instead of hanging the test
+    with three.stream("POST", "/mcp", content=json.dumps(body), headers=headers) as r:
+        assert "text/event-stream" not in r.headers.get("content-type", "")
+        assert json.loads(r.read())["error"]["code"] == -32601  # method not found
+
+
+# -- Host-header check (DNS rebinding), legacy and 2026-07-28 paths ---------------------------------------
+
+
+@pytest.mark.parametrize("modern", [False, True])
+def test_foreign_host_header_is_refused(three, modern):
+    if modern:
+        meta = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": meta}}
+        headers = dict(HEADERS, **{"MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/list"})
+    else:
+        body, headers = LIST, dict(HEADERS)
+    headers.update({"Authorization": f"Bearer {FULL}", "Host": "evil.example"})
+    assert three.post("/mcp", content=json.dumps(body), headers=headers).status_code == 421
+    headers["Host"] = "127.0.0.1:8000"
+    assert three.post("/mcp", content=json.dumps(body), headers=headers).status_code == 200
+
+
+def test_allowed_hosts_replace_the_loopback_list(monkeypatch):
+    fakes.install(monkeypatch, server, fakes.Conn(rows=[]))
+    monkeypatch.setenv("PG_MCP_ALLOWED_HOSTS", "mcp.internal.example")
+    app = http_app.build_app(server.mcp, THREE_TOKENS)
+    headers = dict(HEADERS, Authorization=f"Bearer {FULL}")
+    with TestClient(app, base_url="http://mcp.internal.example") as c:
+        assert c.post("/mcp", content=json.dumps(LIST), headers=headers).status_code == 200
+        assert c.post("/mcp", content=json.dumps(LIST), headers=dict(headers, Host="evil.example")).status_code == 421

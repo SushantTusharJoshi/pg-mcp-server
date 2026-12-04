@@ -596,6 +596,9 @@ def build_mcp(bookstore_tools: bool) -> MCPServer:
     server = MCPServer(
         "pg-mcp-server",
         instructions="Read-only PostgreSQL tools for AI agents",
+        # mcp 2.x serves subscriptions/listen by default: an open-ended stream per request, outside the
+        # per-minute rate limit and the audit log. Nothing here changes at run time, so it is off.
+        subscriptions=False,
     )
     # STEP: the generic tools ask the catalog and run agent SQL, so they fit any schema
     server.add_tool(_mcp_tool(inspect_schema))

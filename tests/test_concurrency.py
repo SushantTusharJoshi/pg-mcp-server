@@ -144,7 +144,7 @@ def test_database_error_response_stays_within_byte_cap(monkeypatch, _audit_to_tm
     fakes.install(monkeypatch, server, fakes.Conn(error=err))
 
     async def via_fastmcp():
-        # the text an agent receives, FastMCP's prefix included
+        # the text an agent receives, the SDK's prefix included
         with pytest.raises(ToolError) as info:
             await server.mcp.call_tool("query", {"sql": "SELECT repeat('x', 300000)::int"})
         return str(info.value)
