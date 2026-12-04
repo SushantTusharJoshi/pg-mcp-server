@@ -10,7 +10,7 @@ flowchart TB
     stdio["stdio transport (default)<br/>server.py main()"]
     http["HTTP transport, PG_MCP_TRANSPORT=http<br/>http_app.py build_app(), 127.0.0.1:8000/mcp"]
     auth["Bearer token check<br/>auth.py BearerAuthMiddleware<br/>sha256 + constant-time compare<br/>401 no token, 403 tool not allowed"]
-    tools["FastMCP tools<br/>server.py"]
+    tools["MCPServer tools (mcp 2.x SDK)<br/>server.py"]
 
     agent --> stdio --> tools
     agent --> http --> auth --> tools

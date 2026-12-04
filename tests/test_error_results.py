@@ -6,10 +6,11 @@ so an agent branching on isError took a refused write for a success.
 
 import asyncio
 import json
+import logging
 
 import asyncpg
 import pytest
-from mcp import types
+from mcp import Client
 from starlette.testclient import TestClient
 
 from pg_mcp import auth, http_app, server
@@ -17,11 +18,14 @@ from tests import fakes
 
 
 def _call(name, arguments):
-    """One tools/call through the MCP request handler (the path stdio and HTTP both use)."""
-    handler = server.mcp._mcp_server.request_handlers[types.CallToolRequest]
-    request = types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(name=name,
-                                                                                            arguments=arguments))
-    return asyncio.run(handler(request)).root
+    """One tools/call through an in-process MCP client and the server's request handling (the path stdio and
+    HTTP both use)."""
+
+    async def go():
+        async with Client(server.mcp) as client:
+            return await client.call_tool(name, arguments)
+
+    return asyncio.run(go())
 
 
 @pytest.fixture
@@ -40,7 +44,7 @@ def db(monkeypatch):
 )
 def test_refusal_is_an_error_result(db, sql, start):
     result = _call("query", {"sql": sql})
-    assert result.isError is True
+    assert result.is_error is True
     (content,) = result.content
     assert content.text.startswith(start), content.text  # the text itself is unchanged
     assert db.calls == []  # still refused before the database
@@ -55,7 +59,7 @@ def test_refusal_is_still_audited_as_refused(db, _audit_to_tmp):
 def test_withheld_refusal_is_an_error_result(db, monkeypatch, tmp_path):
     monkeypatch.setenv("PG_MCP_AUDIT_LOG", str(tmp_path / "missing-dir" / "audit.jsonl"))
     result = _call("query", {"sql": "DROP TABLE books"})
-    assert result.isError is True
+    assert result.is_error is True
     assert result.content[0].text == server.AUDIT_FAILED
 
 
@@ -63,13 +67,13 @@ def test_database_error_is_an_error_result_too(monkeypatch):
     err = asyncpg.exceptions.InvalidTextRepresentationError("invalid input syntax for type integer")
     fakes.install(monkeypatch, server, fakes.Conn(error=err))
     result = _call("query", {"sql": "SELECT 'x'::int"})
-    assert result.isError is True
+    assert result.is_error is True
     assert "Error: database error" in result.content[0].text
 
 
 def test_a_successful_call_is_not_an_error(db):
     result = _call("query", {"sql": "SELECT title FROM books"})
-    assert result.isError is False
+    assert result.is_error is False
     assert "Kindred" in result.content[0].text
 
 
@@ -99,6 +103,25 @@ def test_withheld_successful_result_is_an_error_result(db, monkeypatch, tmp_path
     """A read whose audit record cannot be written is withheld; over MCP that is an error, not a success."""
     monkeypatch.setenv("PG_MCP_AUDIT_LOG", str(tmp_path / "missing-dir" / "audit.jsonl"))
     result = _call("query", {"sql": "SELECT title FROM books"})
-    assert result.isError is True
+    assert result.is_error is True
     assert result.content[0].text == server.AUDIT_FAILED
     assert "Kindred" not in result.content[0].text
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        # a server error quoting a row value
+        asyncpg.exceptions.InvalidTextRepresentationError('invalid input syntax for type integer: "secret-in-row"'),
+        # a client-side error quoting a parameter value (not a PostgresError)
+        asyncpg.exceptions.DataError("invalid input for query argument $1: 'secret-in-row' (expected int)"),
+    ],
+)
+def test_failed_call_leaves_no_values_in_the_log(monkeypatch, caplog, err):
+    """The SDK logs a failed call's text and a crash's traceback; values in them must not reach the log."""
+    fakes.install(monkeypatch, server, fakes.Conn(error=err))
+    caplog.set_level(logging.INFO)
+    result = _call("query", {"sql": "SELECT $1::int", "params": ["x"]})
+    assert result.is_error is True
+    assert "secret-in-row" not in caplog.text
+    assert all("secret-in-row" not in str(r.exc_info) for r in caplog.records)

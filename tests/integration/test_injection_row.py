@@ -106,7 +106,7 @@ def test_mcp_client_sees_the_row_inside_the_fence(planted_row, tmp_path):
                                                      "params": [ISBN]})
 
     result = asyncio.run(go())
-    assert result.isError is False
+    assert result.is_error is False
     _assert_contained(result.content[0].text)
     # the audit record holds neither the bound value nor the row text
     text = (tmp_path / "audit.jsonl").read_text()

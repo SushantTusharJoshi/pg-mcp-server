@@ -11,7 +11,7 @@ import json
 
 import asyncpg
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from pg_mcp import server
 from tests import fakes

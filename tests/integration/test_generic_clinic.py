@@ -126,10 +126,10 @@ def test_refusal_is_an_error_result_over_stdio(tmp_path):
             return ok, refused, parsed, db_error
 
     ok, refused, parsed, db_error = asyncio.run(go())
-    assert ok.isError is False
-    assert refused.isError is True and refused.content[0].text.startswith("Error: only SELECT")
-    assert parsed.isError is True and parsed.content[0].text.startswith("Error: query refused")
-    assert db_error.isError is True and "42501" in db_error.content[0].text
+    assert ok.is_error is False
+    assert refused.is_error is True and refused.content[0].text.startswith("Error: only SELECT")
+    assert parsed.is_error is True and parsed.content[0].text.startswith("Error: query refused")
+    assert db_error.is_error is True and "42501" in db_error.content[0].text
 
 
 # -- the generic tools work on a schema they have never seen ---------------------

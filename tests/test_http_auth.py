@@ -275,11 +275,14 @@ def test_stdio_lists_every_registered_tool():
     import asyncio
 
     http_app.build_app(server.mcp, THREE_TOKENS)
-    from mcp import types
+    from mcp import Client
 
-    handler = server.mcp._mcp_server.request_handlers[types.ListToolsRequest]
-    result = asyncio.run(handler(types.ListToolsRequest(method="tools/list")))
-    assert {t.name for t in result.root.tools} == {"inspect_schema", "query", "search_books"}
+    async def go():
+        async with Client(server.mcp) as client:
+            return await client.list_tools()
+
+    result = asyncio.run(go())
+    assert {t.name for t in result.tools} == {"inspect_schema", "query", "search_books"}
 
 
 # -- 401 and 403 are audited ---------------------------------------------------------------
@@ -353,3 +356,57 @@ def test_refusal_records_join_the_signed_chain(client, monkeypatch, _audit_to_tm
     assert _post(client, _call("query", {"sql": "SELECT 1"}), token=SCHEMA_ONLY).status_code == 403
     count, problems, _ = audit.verify_files([str(_audit_to_tmp)], key.encode())
     assert (count, problems) == (3, [])
+
+
+# -- the 2026-07-28 protocol (mcp 2.x): one self-contained POST per request, routed by MCP-Protocol-Version ---
+
+MODERN = "2026-07-28"
+
+
+def _modern(client, method, params, token, name=None):
+    """A single-exchange request as a 2.x client sends it: version and method in headers and in params._meta."""
+    meta = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {**params, "_meta": meta}}
+    headers = dict(HEADERS, **{"MCP-Protocol-Version": MODERN, "Mcp-Method": method})
+    if name is not None:
+        headers["Mcp-Name"] = name
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    return client.post("/mcp", content=json.dumps(body), headers=headers)
+
+
+def test_modern_tools_list_is_filtered_per_token(three):
+    r = _modern(three, "tools/list", {}, SCHEMA_ONLY)
+    assert r.status_code == 200
+    assert [t["name"] for t in r.json()["result"]["tools"]] == ["inspect_schema"]
+
+
+def test_modern_call_outside_the_token_is_403_and_audited(three, _audit_to_tmp):
+    r = _modern(three, "tools/call", {"name": "query", "arguments": {"sql": "SELECT 1"}}, SCHEMA_ONLY, name="query")
+    assert r.status_code == 403
+    (rec,) = _records(_audit_to_tmp)
+    assert (rec["outcome"], rec["caller"], rec["denied"]) == ("forbidden", "catalog-bot", ["query"])
+
+
+def test_modern_call_without_a_token_is_401(three, _audit_to_tmp):
+    r = _modern(three, "tools/call", {"name": "query", "arguments": {"sql": "SELECT 1"}}, None, name="query")
+    assert r.status_code == 401
+    assert [rec["outcome"] for rec in _records(_audit_to_tmp)] == ["unauthorized"]
+
+
+def test_modern_allowed_call_runs_and_names_the_token(three, _audit_to_tmp):
+    r = _modern(three, "tools/call", {"name": "query", "arguments": {"sql": "SELECT title FROM books"}},
+                QUERY_ONLY, name="query")
+    assert r.status_code == 200
+    assert r.json()["result"]["isError"] is False
+    assert "Kindred" in r.json()["result"]["content"][0]["text"]
+    (rec,) = _records(_audit_to_tmp)
+    assert (rec["outcome"], rec["caller"], rec["tool"]) == ("ok", "sql-bot", "query")
+
+
+def test_modern_refusal_is_an_error_result(three):
+    r = _modern(three, "tools/call", {"name": "query", "arguments": {"sql": "UPDATE books SET price = 0"}},
+                QUERY_ONLY, name="query")
+    assert r.status_code == 200
+    assert r.json()["result"]["isError"] is True
+    assert r.json()["result"]["content"][0]["text"].startswith("Error: only SELECT queries are allowed")
