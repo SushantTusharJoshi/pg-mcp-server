@@ -7,7 +7,7 @@ throughput, latency, error types, pool behaviour and memory. After the last
 level the load drops to one caller on the same warm server to check recovery.
 
 Modes:
-  inproc  the tools through FastMCP's call_tool in this process (stdio path, no transport)
+  inproc  the tools through MCPServer's call_tool in this process (stdio path, no transport)
   http    the streamable HTTP app in a subprocess, with bearer tokens, driven over httpx
 
 Needs a throwaway Postgres seeded as in scripts/run_integration.sh, plus a
@@ -221,7 +221,7 @@ def pct(values: list[float], p: float) -> float:
 
 
 class InProcess:
-    """Tools through FastMCP.call_tool, the same path a stdio request takes after JSON parsing."""
+    """Tools through MCPServer.call_tool, the same path a stdio request takes after JSON parsing."""
 
     name = "inproc"
 
@@ -288,10 +288,9 @@ class InProcess:
 
     async def call(self, case: Case, _ctx) -> tuple[str, bool, int]:
         try:
-            content, _structured = await self.server.mcp.call_tool(case.tool, case.args)
-            text = content[0].text
-            return text, False, 0
-        except Exception as exc:  # ToolError from FastMCP, as an agent sees it
+            result = await self.server.mcp.call_tool(case.tool, case.args)
+            return result.content[0].text, bool(result.is_error), 0
+        except Exception as exc:  # ToolError from MCPServer, as an agent sees it
             return str(exc), True, 0
 
     def pool_stats(self) -> dict:

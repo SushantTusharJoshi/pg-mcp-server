@@ -60,6 +60,11 @@ STILL_REFUSED = {
     "ts_stat_dollar": "SELECT * FROM ts_stat($$DELETE FROM books RETURNING title$$)",
     "ts_stat_qualified": "SELECT * FROM pg_catalog.ts_stat('DELETE FROM books RETURNING title')",
     "crosstab": "SELECT * FROM crosstab('DELETE FROM books RETURNING 1')",
+    "crosstab2_qualified_quoted": "SELECT * FROM public.\"crosstab2\"('DELETE FROM books RETURNING 1')",
+    "crosstab3_quoted": "SELECT * FROM \"crosstab3\"($$DELETE FROM books RETURNING 1$$)",
+    "crosstab4_quoted_schema": "SELECT * FROM \"public\".\"crosstab4\"('DELETE FROM books RETURNING 1')",
+    "connectby_qualified": ("SELECT * FROM public.connectby('books; DELETE FROM books', 'id', 'author_id', '1', 0) "
+                            "AS t(id int, parent int, level int)"),
     "query_to_xml": "SELECT query_to_xml('DELETE FROM books RETURNING 1', true, true, '')",
     "query_to_xml_qualified": "SELECT pg_catalog.query_to_xml($$DELETE FROM books RETURNING 1$$, true, true, '')",
     "dblink_exec": "SELECT dblink_exec('dbname=bookstore', 'DELETE FROM books')",

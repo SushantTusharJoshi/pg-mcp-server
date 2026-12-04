@@ -70,6 +70,37 @@ def test_sql_text_functions_are_denied_by_the_parser(name):
     assert check_sql(f"SELECT * FROM pg_catalog.{name}(x) t") == f"function {name}() is not allowed"
 
 
+TABLEFUNC_SQL_TEXT = ["crosstab2", "crosstab3", "crosstab4", "connectby"]
+NAME_FORMS = {
+    "bare": "{n}",
+    "upper": "{N}",
+    "quoted": '"{n}"',
+    "public": "public.{n}",
+    "public_quoted_name": 'public."{n}"',
+    "both_quoted": '"public"."{n}"',
+    "pg_catalog_quoted": '"pg_catalog"."{n}"',
+    "three_part": "bookstore.public.{n}",
+}
+
+
+@pytest.mark.parametrize("form", sorted(NAME_FORMS))
+@pytest.mark.parametrize("name", TABLEFUNC_SQL_TEXT)
+def test_tablefunc_sql_text_functions_are_denied_in_every_spelling(name, form):
+    """tablefunc installs into any schema (public by default), so the parser matches the name whatever the
+    schema or quoting; the text argument is built without a blocked keyword, so only the parser stops it."""
+    fn = NAME_FORMS[form].format(n=name, N=name.upper())
+    sql = f"SELECT * FROM {fn}(concat('DEL', 'ETE FROM books RETURNING 1')) t"
+    assert not server.BLOCKED_KEYWORDS.search(sql)
+    assert check_sql(sql) == f"function {name}() is not allowed"
+    assert check_sql(f"SELECT {fn}('a', 1)") == f"function {name}() is not allowed"
+
+
+@pytest.mark.parametrize("name", TABLEFUNC_SQL_TEXT)
+def test_tablefunc_sql_text_functions_are_refused_by_the_query_tool(name, no_db):
+    sql = f"SELECT * FROM public.\"{name}\"(concat('DEL', 'ETE FROM books RETURNING 1')) t"
+    assert asyncio.run(server.query(sql)) == f"Error: query refused: function {name}() is not allowed."
+
+
 def test_sqlglot_is_the_reviewed_version():
     """The parser checks and the audit redaction were reviewed against this sqlglot; moving the pin is a
     reviewed change (rerun the corpus and these cases)."""

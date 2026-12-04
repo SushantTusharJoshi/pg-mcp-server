@@ -21,7 +21,7 @@ flowchart TD
     D --> E{"bookstore_tools?"}
     E -- yes --> F["add search_books"]
     E -- no --> G["two generic tools only"]
-    F --> H[["FastMCP server: tools/list shows what was added"]]
+    F --> H[["MCPServer: tools/list shows what was added"]]
     G --> H
     H --> I["HTTP mode: a token naming an unregistered tool fails at startup"]
 ```

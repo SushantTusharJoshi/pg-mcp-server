@@ -12,8 +12,8 @@ import time
 from typing import NoReturn
 
 import asyncpg
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 
 from pg_mcp.audit import AuditLog, build_record, startup_check
@@ -21,6 +21,11 @@ from pg_mcp.output import truncate_utf8, untrusted_block
 from pg_mcp.sql_guard import check_sql
 
 log = logging.getLogger("pg_mcp")
+# mcp 2.x logs a failed tool call's text (INFO) and an unexpected exception's traceback (ERROR) from this logger.
+# A database error can quote a row value and a client-side asyncpg error a parameter value, and neither may
+# reach the logs (SECURITY.md), so it is silenced, as mcp 1.x was; each failure still gets its audit record.
+logging.getLogger("mcp.server.mcpserver.server").setLevel(logging.CRITICAL)
+
 
 def _env(name: str, libpq_name: str, default: str) -> str:
     """PG_* wins, then the standard libpq variable (PGHOST, ...), then the default."""
@@ -93,7 +98,7 @@ MAX_BYTES = max(int(os.getenv("QUERY_MAX_BYTES", "200000")), 1024)
 
 AUDIT = AuditLog()
 AUDIT_FAILED = "Error: the audit record could not be written, so the result is withheld."
-# FastMCP puts this in front of a raised tool error before the agent sees it, so
+# MCPServer puts this in front of a raised tool error before the agent sees it, so
 # an error response budgets for it to stay within MAX_BYTES
 TOOL_ERROR_PREFIX = "Error executing tool {}: "
 
@@ -565,32 +570,35 @@ async def search_books(
 
 @functools.cache  # one wrapper per tool, so every build_mcp registers the same function object
 def _mcp_tool(fn):
-    """The tool as registered with FastMCP: same name, signature and description, but a Refusal
+    """The tool as registered with MCPServer: same name, signature and description, but a Refusal
     comes back as an MCP error result (isError: true) with its text unchanged, starting "Error:".
-    Raising ToolError would also set isError, but FastMCP would put "Error executing tool ..."
+    Raising ToolError would also set isError, but MCPServer would put "Error executing tool ..."
     in front of the text."""
 
     @functools.wraps(fn)
     async def tool(*args, **kwargs):
         out = await fn(*args, **kwargs)
         if isinstance(out, Refusal):
-            # structuredContent matches the {"result": str} output schema FastMCP derives from `-> str`
+            # structuredContent matches the {"result": str} output schema MCPServer derives from `-> str`
             return CallToolResult(content=[TextContent(type="text", text=str(out))],
-                                  structuredContent={"result": str(out)}, isError=True)
+                                  structured_content={"result": str(out)}, is_error=True)
         return out
 
     return tool
 
 
 # -- build_mcp ---------------------------------------------------------------
-# What it does: builds the FastMCP server with the generic tools, plus search_books only when asked.
+# What it does: builds the MCP server with the generic tools, plus search_books only when asked.
 # Catch it:     "How does one server work on any Postgres without exposing tools that assume one schema?"
 # Card:         docs/cards/build-mcp.md
-def build_mcp(bookstore_tools: bool) -> FastMCP:
+def build_mcp(bookstore_tools: bool) -> MCPServer:
     """The MCP server: inspect_schema and query always, search_books only for the bookstore schema."""
-    server = FastMCP(
+    server = MCPServer(
         "pg-mcp-server",
         instructions="Read-only PostgreSQL tools for AI agents",
+        # mcp 2.x serves subscriptions/listen by default: an open-ended stream per request, outside the
+        # per-minute rate limit and the audit log. Nothing here changes at run time, so it is off.
+        subscriptions=False,
     )
     # STEP: the generic tools ask the catalog and run agent SQL, so they fit any schema
     server.add_tool(_mcp_tool(inspect_schema))

@@ -16,7 +16,7 @@ flowchart TB
     stdio["stdio transport (default)<br/>server.py main()"]
     http["HTTP transport, PG_MCP_TRANSPORT=http<br/>http_app.py build_app(), 127.0.0.1:8000/mcp"]
     auth["Bearer token check<br/>auth.py BearerAuthMiddleware<br/>sha256 + constant-time compare<br/>401 no token, 403 tool not allowed"]
-    tools["FastMCP tools<br/>server.py"]
+    tools["MCPServer tools (mcp 2.x SDK)<br/>server.py"]
 
     agent --> stdio --> tools
     agent --> http --> auth --> tools
@@ -219,6 +219,8 @@ docker compose up -d          # Postgres 16 on 127.0.0.1, seeded with 20 books a
 pip install -e .              # or: uv pip install -e .
 python -m pg_mcp.server       # stdio; or try it with: mcp dev src/pg_mcp/server.py
 ```
+
+Dependencies: the MCP Python SDK is pinned to `mcp[cli]>=2.3.0,<2.4` (mcp 2.x; 2.3.0 was the latest stable release on PyPI when checked on Dec 3, 2026), and sqlglot to exactly 30.37.0. Moving either pin is a reviewed change ([SECURITY.md](SECURITY.md#residual-risks)). mcp 2.x no longer installs `httpx`, so the `dev` and `load` extras add it for Starlette's test client and the load harness.
 
 `seed/init.sql` runs only on a fresh volume ([docker-compose.yml](docker-compose.yml) mounts it into `docker-entrypoint-initdb.d`). After pulling changes to it, run `docker compose down -v` once. Teardown: `docker compose down -v`.
 
