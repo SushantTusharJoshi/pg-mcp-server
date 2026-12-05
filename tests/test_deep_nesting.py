@@ -76,3 +76,85 @@ def test_mcp_client_gets_a_refusal_and_the_next_call_is_audited_too(monkeypatch,
     assert deep.content[0].text == "Error: query refused: the SQL is nested too deeply to check."
     assert plain.is_error is False
     assert [r["outcome"] for r in _records(_audit_to_tmp)] == ["refused", "ok"]
+
+
+# -- fixed nesting cap, checked on tokens before the parser runs ----------------------------------------------
+# The parser's own limit moves with how much stack the caller already uses, and nested ARRAY[...] takes about
+# 2.3 times longer to parse per level (about 5 s at 18 levels, run inside the event loop). A fixed cap on
+# bracket depth, counted on tokens, refuses both the same way on every transport, before any parsing.
+
+NESTED_TOO_DEEPLY = "the SQL is nested too deeply to check"
+
+
+def _parse_must_not_run(monkeypatch):
+    from pg_mcp import sql_guard
+
+    def boom(*args, **kwargs):
+        raise AssertionError("sqlglot.parse ran on SQL over the nesting cap")
+
+    monkeypatch.setattr(sql_guard.sqlglot, "parse", boom)
+
+
+def _with_extra_frames(n, fn):
+    """Call fn with n more Python frames on the stack than now (a deeper transport, in effect)."""
+    def rec(k):
+        return fn() if k == 0 else rec(k - 1)
+    return rec(n)
+
+
+def test_cap_values():
+    from pg_mcp import sql_guard
+
+    assert sql_guard.MAX_NESTING == 16
+    assert sql_guard.MAX_BRACKET_NESTING == 8  # Postgres arrays have at most 6 dimensions
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        _nested(17).replace("'nested-secret'", "1"),
+        "SELECT " + "abs(" * 17 + "1" + ")" * 17,
+        "SELECT " + "(SELECT " * 17 + "1" + ")" * 17,
+        "SELECT * FROM " + "(SELECT * FROM " * 17 + "books" + ") t" * 17,
+        "SELECT " + "ARRAY[" * 9 + "1" + "]" * 9,
+        "SELECT " + "ARRAY[(" * 9 + "1" + ")]" * 9,
+    ],
+)
+def test_over_the_cap_is_refused_before_parsing(monkeypatch, sql):
+    _parse_must_not_run(monkeypatch)
+    assert check_sql(sql) == NESTED_TOO_DEEPLY
+    assert redact_sql(sql) is None
+
+
+def test_refusal_is_the_same_at_any_stack_depth():
+    sql = _nested(17)
+    assert check_sql(sql) == _with_extra_frames(600, lambda: check_sql(sql)) == NESTED_TOO_DEEPLY
+
+
+# Each form at exactly the cap; paren-case is the heaviest single form measured (about 40 frames a level).
+AT_THE_CAP = [
+    "SELECT " + "(" * 16 + "1" + ")" * 16,
+    "SELECT " + "abs(" * 16 + "1" + ")" * 16,
+    "SELECT " + "(SELECT " * 16 + "1" + ")" * 16,
+    "SELECT 1 WHERE " + "EXISTS (SELECT 1 WHERE " * 16 + "true" + ")" * 16,
+    "SELECT " + "(CASE WHEN " * 16 + "true" + " THEN 1 END)" * 16,
+    "SELECT " + "(NOT " * 16 + "true" + ")" * 16,
+    "SELECT " + "ROW(" * 16 + "1" + ")" * 16,
+    "SELECT " + "CAST(" * 16 + "1" + " AS int)" * 16,
+    "SELECT " + "ARRAY[" * 8 + "1" + "]" * 8,
+    "SELECT " + "ARRAY[(" * 8 + "1" + ")]" * 8,
+]
+
+
+@pytest.mark.parametrize("sql", AT_THE_CAP)
+def test_at_the_cap_parses_even_with_a_deeper_stack(sql):
+    """Measured transports call check_sql about 26 to 29 frames deep; 200 extra frames leave a wide margin."""
+    assert check_sql(sql) is None
+    assert _with_extra_frames(200, lambda: check_sql(sql)) is None
+    assert _with_extra_frames(200, lambda: redact_sql(sql)) is not None
+
+
+def test_brackets_in_literals_and_comments_do_not_count():
+    sql = "SELECT '" + "(" * 40 + "', $$" + "[" * 40 + "$$ /* " + "(" * 40 + " */ FROM books -- " + "(" * 40
+    assert check_sql(sql) is None
+

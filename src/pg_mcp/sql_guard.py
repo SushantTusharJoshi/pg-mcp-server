@@ -93,16 +93,51 @@ def _is_read(root: exp.Expr) -> bool:
     return isinstance(root, (exp.Select, exp.SetOperation))
 
 
+# Fixed nesting caps, counted on tokens before anything is parsed (tests/test_deep_nesting.py).
+# sqlglot parses recursively, so its own limit (a few dozen levels) moved with how deep the caller's stack
+# already was; nested ARRAY[...] also takes about 2.3 times longer to parse per level (about 5 s at 18).
+# Every measured single form parses at these caps with 200 spare stack frames (transports call this about
+# 26 to 29 frames deep). The RecursionError catch below stays as a backstop for nesting without brackets.
+MAX_NESTING = 16  # ( and [ together
+MAX_BRACKET_NESTING = 8  # [ alone; Postgres arrays have at most 6 dimensions
+NESTED_TOO_DEEPLY = "the SQL is nested too deeply to check"
+
+_OPEN = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
+_CLOSE = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
+
+
+def _too_deep(sql: str) -> bool:
+    """True when brackets nest past either cap. Tokenizing is a loop, not recursion, so any depth is safe to
+    count; brackets inside string literals and comments are not tokens and do not count. Raises TokenError
+    for SQL the tokenizer rejects, which callers already treat as unparseable."""
+    depth = brackets = 0
+    open_brackets: list[bool] = []  # per open token: is it a [
+    for tok in Postgres().tokenize(sql):
+        if tok.token_type in _OPEN:
+            is_bracket = tok.token_type == TokenType.L_BRACKET
+            open_brackets.append(is_bracket)
+            depth += 1
+            brackets += is_bracket
+            if depth > MAX_NESTING or brackets > MAX_BRACKET_NESTING:
+                return True
+        elif tok.token_type in _CLOSE and open_brackets:
+            brackets -= open_brackets.pop()
+            depth -= 1
+    return False
+
+
 def check_sql(sql: str) -> str | None:
     """Return None when the SQL is one plain read, else a short refusal reason."""
     try:
+        if _too_deep(sql):
+            return NESTED_TOO_DEEPLY
         statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
     except (ParseError, TokenError):
         return "the SQL could not be parsed as PostgreSQL"
     except RecursionError:
-        # sqlglot parses recursively: a few dozen nested parentheses exhaust the stack.
-        # Refusing here keeps the call inside the normal refuse-and-audit path.
-        return "the SQL is nested too deeply to check"
+        # Backstop for deep nesting the caps do not count (CASE or NOT chains without brackets):
+        # refusing keeps the call inside the normal refuse-and-audit path.
+        return NESTED_TOO_DEEPLY
 
     if len(statements) != 1:
         return f"expected exactly one statement, found {len(statements)}"
@@ -182,6 +217,8 @@ def redact_sql(sql: str) -> str | None:
     """Return the SQL with every literal replaced by ? and comments dropped,
     or None when it cannot be parsed (the caller then stores only a hash)."""
     try:
+        if _too_deep(sql):
+            return None
         statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
         out = "; ".join(s.transform(_blank).sql(dialect=DIALECT, comments=False) for s in statements)
         # Belt and braces: if any literal token survived the rewrite, store nothing.
