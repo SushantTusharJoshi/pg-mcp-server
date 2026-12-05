@@ -98,12 +98,12 @@ def _is_read(root: exp.Expr) -> bool:
 # already was; nested ARRAY[...] also takes about 2.3 times longer to parse per level (about 5 s at 18).
 # Every measured single form parses at these caps with 200 spare stack frames (transports call this about
 # 26 to 29 frames deep). The RecursionError catch below stays as a backstop for nesting without brackets.
-MAX_NESTING = 16  # ( and [ together
+MAX_NESTING = 16  # (, [ and { together ({ is not Postgres syntax, but sqlglot parses it recursively)
 MAX_BRACKET_NESTING = 8  # [ alone; Postgres arrays have at most 6 dimensions
 NESTED_TOO_DEEPLY = "the SQL is nested too deeply to check"
 
-_OPEN = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
-_CLOSE = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
+_OPEN = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET, TokenType.L_BRACE})
+_CLOSE = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET, TokenType.R_BRACE})
 
 
 def _too_deep(sql: str) -> bool:

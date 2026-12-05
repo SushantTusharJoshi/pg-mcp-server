@@ -158,3 +158,30 @@ def test_brackets_in_literals_and_comments_do_not_count():
     sql = "SELECT '" + "(" * 40 + "', $$" + "[" * 40 + "$$ /* " + "(" * 40 + " */ FROM books -- " + "(" * 40
     assert check_sql(sql) is None
 
+
+
+# -- the RecursionError backstop: deep nesting without brackets still reaches the parser -----------------------
+DEEP_WITHOUT_BRACKETS = [
+    "SELECT " + "CASE WHEN true THEN " * 1000 + "1" + " END" * 1000,
+    "SELECT " + "NOT " * 1000 + "true",
+]
+
+
+@pytest.mark.parametrize("sql", DEEP_WITHOUT_BRACKETS)
+def test_backstop_refuses_deep_nesting_without_brackets(monkeypatch, _audit_to_tmp, sql):
+    from pg_mcp import sql_guard
+
+    assert not sql_guard._too_deep(sql)  # the cap does not see it, so the parser's RecursionError must
+    assert check_sql(sql) == NESTED_TOO_DEEPLY
+    assert redact_sql(sql) is None
+    db = fakes.install(monkeypatch, server, fakes.Conn(rows=[{"n": 1}]))
+    assert asyncio.run(server.query(sql)) == "Error: query refused: the SQL is nested too deeply to check."
+    assert db.calls == []
+    (rec,) = _records(_audit_to_tmp)
+    assert rec["outcome"] == "refused" and rec["sql"] is None and rec["sql_unparsed"] is True
+    assert rec["sql_sha256"] == hashlib.sha256(sql.encode("utf-8")).hexdigest()
+
+
+def test_braces_count_toward_the_cap(monkeypatch):
+    _parse_must_not_run(monkeypatch)
+    assert check_sql("SELECT " + "{" * 17 + "1" + "}" * 17) == NESTED_TOO_DEEPLY
