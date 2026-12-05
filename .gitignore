@@ -5,3 +5,4 @@ dist/
 build/
 .env
 pg-mcp-audit.jsonl
+pg-mcp-audit.jsonl.lock
