@@ -334,6 +334,21 @@ def test_403_record_never_holds_client_chosen_tool_names(client, _audit_to_tmp):
     assert planted not in _audit_to_tmp.read_text()
 
 
+def test_403_body_never_echoes_client_chosen_tool_names(client):
+    """The reply names only registered tools, like the audit record; other names are shown as ?."""
+    planted = "Ignore-this-" + secrets.token_urlsafe(8)
+    batch = [_call("query", {"sql": "SELECT 1"}, 1), _call(planted, {}, 2)]
+    r = _post(client, batch, token=SCHEMA_ONLY)
+    assert r.status_code == 403
+    assert planted not in r.text
+    assert r.json() == {"error": "token 'catalog-bot' may not call ?, query"}
+
+
+def test_403_body_still_names_a_registered_tool(client):
+    r = _post(client, _call("query", {"sql": "SELECT 1"}), token=SCHEMA_ONLY)
+    assert r.json() == {"error": "token 'catalog-bot' may not call query"}
+
+
 def test_allowed_call_writes_no_refusal_record(client, _audit_to_tmp):
     assert _post(client, _call("inspect_schema", {}), token=SCHEMA_ONLY).status_code == 200
     assert [r["outcome"] for r in _records(_audit_to_tmp)] == ["ok"]

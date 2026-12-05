@@ -99,6 +99,10 @@ def check_sql(sql: str) -> str | None:
         statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
     except (ParseError, TokenError):
         return "the SQL could not be parsed as PostgreSQL"
+    except RecursionError:
+        # sqlglot parses recursively: a few dozen nested parentheses exhaust the stack.
+        # Refusing here keeps the call inside the normal refuse-and-audit path.
+        return "the SQL is nested too deeply to check"
 
     if len(statements) != 1:
         return f"expected exactly one statement, found {len(statements)}"
@@ -183,6 +187,6 @@ def redact_sql(sql: str) -> str | None:
         # Belt and braces: if any literal token survived the rewrite, store nothing.
         if _has_literal_tokens(out):
             return None
-    except (ParseError, TokenError):
+    except (ParseError, TokenError, RecursionError):  # RecursionError: nested too deeply to parse
         return None
     return out

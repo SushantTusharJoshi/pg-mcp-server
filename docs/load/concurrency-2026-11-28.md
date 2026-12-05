@@ -189,3 +189,37 @@ With no slow calls, the pool stops being the limit: Postgres never had more than
 | Postgres `max_connections` | At least server processes x pool + admin + other clients, with headroom. Postgres keeps 3 slots for superusers. | On `main` the leaked pools hit the 97 usable slots. |
 | Pool acquire timeout (`PG_MCP_POOL_ACQUIRE_TIMEOUT_S`, default 10) | Keep it well under the agent's own timeout (30 s here), so an overloaded call comes back as `Error: the server is busy, ...` with an audit line `outcome: "pool_timeout"` instead of queueing until the agent gives up. Raise it only if agents allow longer per call. | All latency under overload is time waiting for a connection: in-process connection wait p95 was 14.8 s at N=100 and 25.3 s at N=400 with pool 5. |
 | Follow-ups, not changed here | (1) Stop an HTTP call when its client disconnects. (2) A per-token rate limit. (3) `structured_output=False` to halve the response size on the wire. | Abandoned HTTP calls kept running and held connections. |
+
+## Re-run after PR #17 and PR #18, Dec 4, 2026
+
+PR #17 changed what the harness reads: refusals and withheld results come back as error results (`isError: true`, text unchanged), and HTTP `401` and `403` refusals each write an audit record (`outcome: "unauthorized"` / `"forbidden"`). PR #18 moved to mcp 2.x. The harness counted every refusal as `error:other` and flagged the new records, so every level came out unhealthy (seen locally on `86185ac` before the update: `unexpected:attack:error:other`, `audit_outcome:unauthorized`, `audit_lines_missing:-1`).
+
+Harness changes ([`scripts/load/harness.py`](../../scripts/load/harness.py), tests in [`tests/test_load_harness.py`](../../tests/test_load_harness.py)):
+
+- An error result whose text starts with `Error:` and carries no SQLSTATE is a refusal; a withheld result is `audit_failed` whether or not `isError` is set.
+- `unauthorized`, `forbidden` and `rate_limited` records are valid audit lines (no tool, or only the denied one; `client`, `denied`, `rejected` allowed; never SQL). They are reconciled on their own, not against tool calls.
+- Over HTTP, each fresh server gets one request without a token (the readiness probe, expected `401`) and one `query` call from a token whose list holds only `inspect_schema` (expected `403`). The level fails unless the status codes match and exactly one `unauthorized` and one `forbidden` record appear.
+- `psutil` is imported where memory is sampled, so the tests load the harness without the `load` extra.
+
+One local run, small levels, default mix, pool 5 in both modes, statement timeout 5 s, 10 s per level:
+
+```sh
+python scripts/load/harness.py --modes inproc,http --levels 1,5,10,25 --duration 10 --out results.json
+```
+
+Environment: Apple M4 Pro, 14 cores, macOS 27.2; Postgres 16.14 (Homebrew), a throwaway cluster on a private loopback port; Python 3.13.5, asyncpg 0.32.0, mcp 2.3.0, sqlglot 30.37.0.
+
+| mode | level | calls | calls/s | p50 ms | p95 ms | max conns | conns after | RSS max MB | healthy |
+|---|---|---|---|---|---|---|---|---|---|
+| inproc | N1 | 20 | 2.0 | 1.8 | 5002.1 | 1 | 1 | 105.8 | True |
+| inproc | N5 | 137 | 13.6 | 2.1 | 5003.1 | 5 | 5 | 119.3 | True |
+| inproc | N10 | 156 | 15.4 | 11.3 | 5008.9 | 5 | 5 | 134.5 | True |
+| inproc | N25 | 195 | 19.2 | 32.3 | 4994.1 | 5 | 5 | 140.6 | True |
+| inproc | recovery-N1 | 20 | 2.0 | 1.4 | 5002.0 | 5 | 5 | 143.5 | True |
+| http | N1 | 20 | 2.0 | 3.2 | 5003.6 | 1 | 1 | 105.0 | True |
+| http | N5 | 137 | 13.4 | 4.3 | 5004.5 | 5 | 5 | 117.2 | True |
+| http | N10 | 157 | 10.4 | 15.6 | 5012.7 | 5 | 5 | 134.4 | True |
+| http | N25 | 203 | 19.8 | 51.7 | 5013.4 | 5 | 5 | 129.8 | True |
+| http | recovery-N1 | 20 | 2.0 | 3.6 | 5004.3 | 5 | 5 | 135.8 | True |
+
+Every level was healthy: no violation, no agent timeout, no pool timeout. Every write and attack call was refused, the database snapshot was unchanged, every call had one audit line whose outcome matched what the caller saw (in-process) or the calls sent per token (HTTP), and each HTTP level had exactly its one `unauthorized` and one `forbidden` record. The p95 near 5 s is the slow kind (`pg_sleep`) ending at the statement timeout, as designed; from N=10 the normal kind's p95 is also near 5 s because 5 connections are shared with those slow calls (the same queueing as on Nov 28). This run is a correctness check at small levels, not a new capacity measurement; the capacity figures above still come from Nov 28.

@@ -238,7 +238,8 @@ class BearerAuthMiddleware:
             if denied:
                 names = sorted({t if t in self.known_tools else UNKNOWN_TOOL for t in denied})
                 self._write_refused("forbidden", entry.token_id, denied=names)
-                await _error(403, f"token {entry.token_id!r} may not call {', '.join(denied)}")(scope, receive, send)
+                # the reply names the same tools as the record, so client-chosen text is never echoed back
+                await _error(403, f"token {entry.token_id!r} may not call {', '.join(names)}")(scope, receive, send)
                 return
 
         # RETURN: pass the request on with the token ID for the audit record and its tools for tools/list
