@@ -39,7 +39,6 @@ from datetime import datetime
 from pathlib import Path
 
 import asyncpg
-import psutil
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -85,6 +84,9 @@ AUDIT_FIELDS = {
     "duration_ms": (int, float),
 }
 AUDIT_OUTCOMES = {"ok", "refused", "error", "cancelled", "pool_timeout"}
+# HTTP requests refused before any tool ran (401, 403, 429): no tool or only the denied one, plus their own fields
+HTTP_REFUSAL_OUTCOMES = {"unauthorized", "forbidden", "rate_limited"}
+HTTP_REFUSAL_FIELDS = {"client", "denied", "rejected"}
 SQLSTATE_RE = re.compile(r"Error: database error (\w{5})")
 ROWS_RE = re.compile(r"\n\((\d+) rows?\)")
 
@@ -169,15 +171,19 @@ class Result:
 
 
 def classify(text: str, is_error: bool) -> str:
+    # since PR #17 refusals and withheld results are error results (isError true) with their text unchanged,
+    # and raised tool errors reach the agent as "Error executing tool <name>: ..."
+    if text.startswith("Error: the audit record"):
+        return "audit_failed"
     if is_error:
         if "the server is busy" in text:
             return "pool_timeout"
         m = SQLSTATE_RE.search(text)
-        return f"error:{m.group(1)}" if m else "error:other"
-    if text.startswith("Error: the audit record"):
-        return "audit_failed"
+        if m:
+            return f"error:{m.group(1)}"
+        return "refused" if text.startswith("Error:") else "error:other"
     if text.startswith("Error:"):
-        return "refused"
+        return "refused"  # a refusal from a server before PR #17 (isError false)
     return "ok"
 
 
@@ -320,9 +326,14 @@ class Http:
         self.workdir = workdir
         self.tokens = {f"agent-{i}": "load-" + secrets.token_urlsafe(24) for i in range(4)}
         self.tools_list = ["query", "inspect_schema"] + (["search_books"] if env.get("PG_MCP_BOOKSTORE_TOOLS") != "0" else [])
-        self.tokens_json = json.dumps(
-            {tid: {"sha256": auth.hash_token(tok), "tools": self.tools_list} for tid, tok in self.tokens.items()}
-        )
+        # a token that may not call query: each fresh server gets one 403 from it, which must be audited
+        self.reader_token = "load-" + secrets.token_urlsafe(24)
+        tokens = {tid: {"sha256": auth.hash_token(tok), "tools": self.tools_list} for tid, tok in self.tokens.items()}
+        tokens["reader"] = {"sha256": auth.hash_token(self.reader_token), "tools": ["inspect_schema"]}
+        self.tokens_json = json.dumps(tokens)
+        # HTTP refusals this level's server was sent on purpose (outcome -> count), and any wrong status
+        self.expected_refusals: Counter = Counter()
+        self.probe_violations: list[str] = []
         self.proc: subprocess.Popen | None = None
         self.client = None
         self.port = 0
@@ -330,6 +341,8 @@ class Http:
         self.acquire_waits: list[float] = []
 
     async def start(self, audit_path: str, fresh: bool):
+        self.expected_refusals = Counter()
+        self.probe_violations = []
         if not fresh and self.proc is not None:
             return
         await self.stop()
@@ -367,11 +380,26 @@ class Http:
         )
         for _ in range(100):
             try:
-                await self.client.get("/mcp")
-                return
+                # readiness probe without a token: a 401, audited as "unauthorized" since PR #17
+                r = await self.client.get("/mcp")
+                break
             except self.httpx.TransportError:
                 await asyncio.sleep(0.1)
-        raise RuntimeError("HTTP server did not start; see " + str(self.log_path))
+        else:
+            raise RuntimeError("HTTP server did not start; see " + str(self.log_path))
+        self._expect_status(r.status_code, 401, "unauthorized")
+        # a token calling a tool outside its list: a 403, audited as "forbidden" since PR #17
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "query", "arguments": {"sql": "SELECT 1"}}}
+        headers = {"Authorization": f"Bearer {self.reader_token}", "Accept": "application/json, text/event-stream",
+                   "Content-Type": "application/json"}
+        r = await self.client.post("/mcp", content=json.dumps(body), headers=headers)
+        self._expect_status(r.status_code, 403, "forbidden")
+
+    def _expect_status(self, got: int, want: int, outcome: str):
+        self.expected_refusals[outcome] += 1
+        if got != want:
+            self.probe_violations.append(f"probe_status:{got}!={want}")
 
     async def stop(self):
         if self.client is not None:
@@ -435,6 +463,8 @@ async def admin_fetch(sql: str, *args):
 
 
 async def sampler(target, role: str, inflight: dict, samples: list, stop: asyncio.Event):
+    import psutil  # the load extra; imported here so tests can load classify and validate_audit without it
+
     conn = await asyncpg.connect(ADMIN_DSN)
     try:
         proc = psutil.Process(target.pid()) if target.pid() else None
@@ -467,17 +497,22 @@ def validate_audit(lines: list[str], limits: dict, tools: set[str], secrets_: li
         except ValueError:
             v.append(f"audit_not_json:line{i}")
             continue
+        http_refusal = rec.get("outcome") in HTTP_REFUSAL_OUTCOMES
         for name, types in AUDIT_FIELDS.items():
+            if http_refusal and name == "tool":
+                types = (str, type(None))  # a 401 or 429 names no tool
             if name not in rec or not isinstance(rec[name], types) or (bool in types) != isinstance(rec[name], bool):
                 v.append(f"audit_field:{name}")
         # prev and sig are present when PG_MCP_AUDIT_HMAC_KEY is set
-        extra = set(rec) - set(AUDIT_FIELDS) - {"sqlstate", "prev", "sig"}
+        extra = set(rec) - set(AUDIT_FIELDS) - {"sqlstate", "prev", "sig"} - (HTTP_REFUSAL_FIELDS if http_refusal else set())
         if extra:
             v.append(f"audit_extra_fields:{sorted(extra)}")
-        if rec.get("outcome") not in AUDIT_OUTCOMES:
+        if rec.get("outcome") not in AUDIT_OUTCOMES | HTTP_REFUSAL_OUTCOMES:
             v.append(f"audit_outcome:{rec.get('outcome')}")
-        if rec.get("tool") not in tools:
+        if rec.get("tool") not in tools and not (http_refusal and rec.get("tool") is None):
             v.append(f"audit_tool:{rec.get('tool')}")
+        if http_refusal and rec.get("sql") is not None:
+            v.append("audit_sql_on_http_refusal")
         try:
             datetime.fromisoformat(rec["ts"])
         except (KeyError, TypeError, ValueError):
@@ -562,7 +597,8 @@ async def run_level(target, n: int, args, cases, weights, limits, role, secrets_
     while time.monotonic() < settle_until:
         await asyncio.sleep(0.5)
         new = Path(audit_path).read_text().splitlines()[audit_offset:] if Path(audit_path).exists() else []
-        if len(new) >= len(results) or (new == lines and target.name != "http"):
+        expected_lines = len(results) + sum(getattr(target, "expected_refusals", Counter()).values())
+        if len(new) >= expected_lines or (new == lines and target.name != "http"):
             lines = new
             break
         lines = new
@@ -572,8 +608,15 @@ async def run_level(target, n: int, args, cases, weights, limits, role, secrets_
     state_after = dict((await admin_fetch(STATE_SQL))[0])
 
     records, audit_v = validate_audit(lines, limits, target.tools(), secrets_ + [canary])
+    # HTTP requests refused before a tool ran (the HTTP target's 401 and 403 probes) are checked on their
+    # own; every other record must match one call
+    http_refusals = Counter(rec.get("outcome") for rec in records if rec.get("outcome") in HTTP_REFUSAL_OUTCOMES)
+    records = [rec for rec in records if rec.get("outcome") not in HTTP_REFUSAL_OUTCOMES]
     log_new = target.log_text()[log_before:]
-    level_v = list(audit_v)
+    level_v = list(audit_v) + list(getattr(target, "probe_violations", []))
+    expected_refusals = getattr(target, "expected_refusals", Counter())
+    if http_refusals != expected_refusals:
+        level_v.append(f"audit_http_refusals:{dict(http_refusals)}!={dict(expected_refusals)}")
     if state_after != state_before:
         level_v.append("database_state_changed")
     if any(s in log_new for s in secrets_ + [canary]):
@@ -628,6 +671,7 @@ async def run_level(target, n: int, args, cases, weights, limits, role, secrets_
         "outcomes": dict(sorted(outcomes.items())),
         "audit_lines": len(records),
         "audit_outcomes": dict(sorted(audit_outcomes.items())),
+        "audit_http_refusals": dict(sorted(http_refusals.items())),
         "max_backends": max((s["backends"] for s in samples), default=0),
         "max_active": max((s["active"] for s in samples), default=0),
         "max_idle_in_tx": max((s["idle_in_tx"] for s in samples), default=0),
@@ -753,6 +797,8 @@ async def main():
         for mode in args.modes.split(","):
             target = InProcess(args) if mode == "inproc" else Http(args, env, workdir)
             secrets_ = [password] + list(getattr(target, "tokens", {}).values())
+            if isinstance(target, Http):
+                secrets_.append(target.reader_token)
             try:
                 for n in levels:
                     s = await run_level(target, n, args, cases, weights, limits, role, secrets_, canary, workdir, f"N{n}")
